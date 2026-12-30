@@ -1,0 +1,57 @@
+--- a/front_end/core/sdk/ChildTargetManager.test.ts
++++ b/front_end/core/sdk/ChildTargetManager.test.ts
+@@ -56,6 +56,54 @@
+     assert.strictEqual(childTargetManager.childTargets()[0].id(), TARGET_ID);
+   });
+ 
++  for (const cancel of [false, true]) {
++    it(`closes the private hidden target ${cancel ? 'on cancellation' : 'on completion'}`, async () => {
++      const parent = universe.createTarget();
++      const manager = new SDK.ChildTargetManager.ChildTargetManager(parent);
++      const agent = parent.targetAgent();
++      const sessionId = createSessionId();
++      const getError = (): undefined => undefined;
++      const create = sinon.stub(agent, 'invoke_createTarget').resolves({targetId: TARGET_ID, getError});
++      const attach = sinon.stub(agent, 'invoke_attachToTarget').callsFake(async () => {
++        await manager.attachedToTarget({sessionId, targetInfo: createTargetInfo(TARGET_ID), waitingForDebugger: false});
++        return {sessionId, getError};
++      });
++      const close = sinon.stub(agent, 'invoke_closeTarget').resolves({success: true, getError});
++      const controller = new AbortController();
++      const reason = new Error('Cancel private request');
++      let disposed = (): boolean => false;
++      try {
++        try {
++          const result = await manager.withPrivateHiddenTarget(async session => {
++            assert.lengthOf(manager.childTargets(), 0);
++            assert.isNull(universe.targetManager.targetById(TARGET_ID));
++            assert.isFalse(session.isDisposed());
++            disposed = () => session.isDisposed();
++            if (cancel) {
++              controller.abort(reason);
++              return await new Promise<string>(() => {});
++            }
++            return 'complete';
++          }, controller.signal);
++          assert.isFalse(cancel);
++          assert.strictEqual(result, 'complete');
++        } catch (error) {
++          assert.isTrue(cancel);
++          assert.strictEqual(error, reason);
++        }
++        sinon.assert.calledOnceWithExactly(create, {url: 'about:blank', background: true, hidden: true});
++        sinon.assert.calledOnceWithExactly(attach, {targetId: TARGET_ID, flatten: true});
++        sinon.assert.calledOnceWithExactly(close, {targetId: TARGET_ID});
++        assert.isTrue(disposed());
++        assert.lengthOf(manager.childTargets(), 0);
++      } finally {
++        create.restore();
++        attach.restore();
++        close.restore();
++      }
++    });
++  }
++
+   it('sets subtarget type', async () => {
+     const target = universe.createTarget();
+     const childTargetManager = new SDK.ChildTargetManager.ChildTargetManager(target);

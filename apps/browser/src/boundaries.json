@@ -3915,6 +3915,62 @@
         "packages/phone/ios/PageWatcher.swift#let now = state == .enteringFullscreen || state == .inFullscreen"
       ],
       "detected": false
+    },
+    {
+      "id": "devtools:late-stream-data",
+      "source": "page",
+      "guard": "Late WebSocket and EventSource frames are recorded under their protocol request ID with unknown handshake URL; event payloads are rendered as text and formatted JSON or GraphQL, never evaluated. Formatter handles only bounded payloads.",
+      "checks": [
+        "devtools/patches/01-network-late-stream.patch#streamStartedBeforeCapture",
+        "devtools/patches/02-network-event-format.patch#formatEventPayload"
+      ],
+      "detected": false
+    },
+    {
+      "id": "devtools:http-composer",
+      "source": "page",
+      "guard": "The request composer validates HTTP(S) URLs, methods and headers before sending in an isolated runtime context, omits cookies by default, only includes them for the same origin when requested, blocks redirection, requires confirmation for mutation/replay, and discards results after navigation. A separate one-shot CORS bypass uses a temporary hidden target with no cookies.",
+      "checks": [
+        "devtools/patches/04-http-composer.patch#validateComposerRequest",
+        "devtools/patches/04-http-composer.patch#allowUnsafeEvalBlockedByCSP: false",
+        "devtools/patches/07-http-cors.patch#hidden: true",
+        "devtools/patches/08-http-cors-lifecycle-tests.patch#closes the private hidden target"
+      ],
+      "detected": false
+    },
+    {
+      "id": "devtools:page-cors",
+      "source": "page",
+      "guard": "An explicit user-selected exact destination origin applies only to the current main page execution context and tab. Fetch response interception checks source Origin, frame, exact destination, excludes redirects and private-network preflight, and disables on navigation, target change, closing its drawer or conflicting interception. Credential grants require independent consent, expose no Set-Cookie header, preserve browser cookie policy, and modified responses are no-store with preflight max-age zero.",
+      "checks": [
+        "devtools/patches/09-page-cors.patch#pageCorsResponse",
+        "devtools/patches/09-page-cors.patch#disablePageCorsOverride",
+        "devtools/patches/10-page-cors-credentials.patch#allowCredentials",
+        "devtools/patches/11-page-cors-tests.patch#matches only source origin, destination origin, and main frame"
+      ],
+      "detected": false
+    },
+    {
+      "id": "devtools:technology-scan",
+      "source": "page",
+      "guard": "Local technology and accessibility scans run in a separate isolated world, cap DOM and asset inspection, and render bounded heuristic summaries as text without sending data externally.",
+      "checks": [
+        "devtools/patches/05-technologies.patch#scanVoltaDocument",
+        "devtools/patches/05-technologies.patch#invoke_createIsolatedWorld",
+        "devtools/patches/05-technologies.patch#note.textContent"
+      ],
+      "detected": false
+    },
+    {
+      "id": "devtools:resource-overlay",
+      "source": "other-app",
+      "guard": "Only explicit opt-in packaging accepts a provided DevTools overlay after verifying artifact, exact engine binary, original packed assets, source patches, replacement bytes and resulting pack hashes. Resource IDs are derived from unique decoded byte-identical baseline assets; aliases, path-list changes and ambiguous assets are rejected.",
+      "checks": [
+        "devtools/repack.mjs#Overlay provenance mismatch",
+        "devtools/repack.mjs#No unique stock DataPack mapping",
+        "devtools/repack.mjs#Overlay output hash mismatch"
+      ],
+      "detected": false
     }
   ]
 }

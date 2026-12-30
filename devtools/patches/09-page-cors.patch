@@ -1,0 +1,450 @@
+--- a/front_end/core/sdk/NetworkManager.ts
++++ b/front_end/core/sdk/NetworkManager.ts
+@@ -735,6 +735,79 @@
+ const MAX_EAGER_POST_REQUEST_BODY_LENGTH = 64 * 1024;             // bytes
+ const MAX_RESPONSE_BODY_TOTAL_BUFFER_LENGTH = 250 * 1024 * 1024;  // bytes
+ 
++export interface PageCorsScope {
++  sourceOrigin: string;
++  destinationOrigin: string;
++  frameId: string;
++}
++
++export function parsePageCorsOrigin(value: string): string {
++  const url = new URL(value.trim());
++  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
++      url.pathname !== '/' || url.search || url.hash) {
++    throw new Error('Enter one exact HTTP(S) origin, including its scheme and port.');
++  }
++  return url.origin;
++}
++
++export type PageCorsResponse = {kind: 'preflight'|'response', headers: Protocol.Fetch.HeaderEntry[]};
++
++export function pageCorsResponse(scope: PageCorsScope, event: {
++  frameId: string;
++  resourceType: string;
++  request: {url: string, method: string, headers: Record<string, string>};
++  responseStatusCode?: number;
++  responseHeaders?: Protocol.Fetch.HeaderEntry[];
++  responseErrorReason?: string;
++  redirectedRequestId?: string;
++}): PageCorsResponse|null {
++  if (event.frameId !== scope.frameId || event.responseStatusCode === undefined || event.responseErrorReason ||
++      event.redirectedRequestId || [301, 302, 303, 307, 308].includes(event.responseStatusCode) ||
++      ['Document', 'WebSocket'].includes(event.resourceType)) {
++    return null;
++  }
++  if (new URL(event.request.url).origin !== scope.destinationOrigin) {
++    return null;
++  }
++  const headers = Object.entries(event.request.headers);
++  const header = (name: string): string|undefined => headers.find(([key]) => key.toLowerCase() === name)?.[1];
++  if (header('origin') !== scope.sourceOrigin || header('access-control-request-private-network')) {
++    return null;
++  }
++  const responseHeaders = event.responseHeaders ?? [];
++  const responseHeader = (name: string): string|undefined =>
++      responseHeaders.find(({name: key}) => key.toLowerCase() === name)?.value;
++  if (responseHeader('access-control-allow-origin') === scope.sourceOrigin &&
++      responseHeader('access-control-allow-credentials') === 'true') {
++    return null;
++  }
++  const preflightMethod = header('access-control-request-method');
++  if (event.request.method === 'OPTIONS' && preflightMethod) {
++    return {
++      kind: 'preflight',
++      headers: [
++        {name: 'Access-Control-Allow-Origin', value: '*'},
++        {name: 'Access-Control-Allow-Methods', value: preflightMethod},
++        {name: 'Access-Control-Allow-Headers', value: header('access-control-request-headers') ?? ''},
++        {name: 'Access-Control-Max-Age', value: '0'},
++        {name: 'Cache-Control', value: 'no-store'},
++      ],
++    };
++  }
++  return {
++    kind: 'response',
++    headers: [
++      ...responseHeaders.filter(({name}) => ![
++        'access-control-allow-origin', 'access-control-allow-credentials', 'access-control-expose-headers',
++        'cache-control', 'expires',
++      ].includes(name.toLowerCase())),
++      {name: 'Access-Control-Allow-Origin', value: '*'},
++      {name: 'Access-Control-Expose-Headers', value: '*'},
++      {name: 'Cache-Control', value: 'no-store'},
++    ],
++  };
++}
++
+ export class FetchDispatcher implements ProtocolProxyApi.FetchDispatcher {
+   readonly #fetchAgent: ProtocolProxyApi.FetchApi;
+   readonly #manager: NetworkManager;
+@@ -746,14 +819,17 @@
+     this.#multitargetNetworkManager = this.#manager.target().targetManager().getNetworkManager();
+   }
+ 
+-  requestPaused({requestId, request, resourceType, responseStatusCode, responseHeaders, networkId}:
+-                    Protocol.Fetch.RequestPausedEvent): void {
++  requestPaused(event: Protocol.Fetch.RequestPausedEvent): void {
++    const {requestId, request, resourceType, responseStatusCode, responseHeaders, networkId} = event;
+     const networkRequest = networkId ? this.#manager.requestForId(networkId) : null;
+     // If there was no 'Network.responseReceivedExtraInfo' event (e.g. for 'file:/' URLSs),
+     // populate 'originalResponseHeaders' with the headers from the 'Fetch.requestPaused' event.
+     if (networkRequest?.originalResponseHeaders.length === 0 && responseHeaders) {
+       networkRequest.originalResponseHeaders = responseHeaders;
+     }
++    if (this.#multitargetNetworkManager.handlePageCorsResponse(this.#manager, event)) {
++      return;
++    }
+     void this.#multitargetNetworkManager.requestIntercepted(
+         new InterceptedRequest(this.#multitargetNetworkManager, this.#fetchAgent, request, resourceType, requestId,
+                                networkRequest, responseStatusCode, responseHeaders));
+@@ -2232,6 +2308,11 @@
+   #extraHeaders?: Protocol.Network.Headers;
+   #customUserAgent?: string;
+   #isBlocking = false;
++  #pageCorsOverride: {
++    scope: PageCorsScope,
++    manager: NetworkManager,
++    context: ExecutionContext,
++  }|null = null;
+ 
+   constructor(targetManager: TargetManager) {
+     super();
+@@ -2249,6 +2330,11 @@
+     this.updateBlockedPatterns();
+ 
+     this.#targetManager.observeModels(NetworkManager, this);
++    this.#targetManager.addScopeChangeListener(() => {
++      if (this.#pageCorsOverride && this.#targetManager.scopeTarget() !== this.#pageCorsOverride.manager.target()) {
++        void this.disablePageCorsOverride();
++      }
++    });
+   }
+ 
+   static instance(opts: {
+@@ -2324,9 +2410,26 @@
+     }
+     this.#networkAgents.add(networkAgent);
+     this.#fetchAgents.add(fetchAgent);
++    networkManager.target().registerPageDispatcher({
++      frameStartedNavigating: ({frameId}): void => {
++        if (this.#pageCorsOverride?.manager === networkManager && this.#pageCorsOverride.scope.frameId === frameId) {
++          void this.disablePageCorsOverride();
++        }
++      },
++    });
++    networkManager.addEventListener(Events.RequestStarted, ({data}): void => {
++      if (this.#pageCorsOverride?.manager === networkManager &&
++          this.#pageCorsOverride.scope.frameId === data.request.frameId &&
++          data.request.resourceType() === Common.ResourceType.resourceTypes.Document) {
++        void this.disablePageCorsOverride();
++      }
++    });
+   }
+ 
+   modelRemoved(networkManager: NetworkManager): void {
++    if (this.#pageCorsOverride?.manager === networkManager) {
++      void this.disablePageCorsOverride();
++    }
+     for (const entry of this.inflightMainResourceRequests) {
+       const manager = NetworkManager.forRequest((entry[1]));
+       if (manager !== networkManager) {
+@@ -2435,6 +2538,95 @@
+         this.isOffline(), this.isThrottling() ? this.#networkConditions : null, ...this.#networkAgents);
+   }
+ 
++  pageCorsOverride(): PageCorsScope|null {
++    return this.#pageCorsOverride?.scope ?? null;
++  }
++
++  async enablePageCorsOverride(destination: string): Promise<void> {
++    const destinationOrigin = parsePageCorsOrigin(destination);
++    if (this.isIntercepting()) {
++      throw new Error('Disable Local Overrides and other request interception before enabling the CORS override.');
++    }
++    if (this.#pageCorsOverride) {
++      await this.disablePageCorsOverride();
++    }
++    const target = this.#targetManager.scopeTarget();
++    const context = target?.model(RuntimeModel)?.defaultExecutionContext();
++    const manager = target?.model(NetworkManager);
++    if (!target || target !== this.#targetManager.primaryPageTarget() || !context?.frameId || !manager) {
++      throw new Error('Open the main HTTP(S) page in this tab first.');
++    }
++    const sourceOrigin = parsePageCorsOrigin(context.origin);
++    if (sourceOrigin === destinationOrigin) {
++      throw new Error('Same-origin requests do not need a CORS override.');
++    }
++    if (this.isIntercepting()) {
++      throw new Error('Another request interception is active.');
++    }
++    const scope = {sourceOrigin, destinationOrigin, frameId: context.frameId};
++    const override = {scope, manager, context};
++    this.#pageCorsOverride = override;
++    const result = await target.fetchAgent().invoke_enable({
++      patterns: [{urlPattern: destinationOrigin + '/*', requestStage: Protocol.Fetch.RequestStage.Response}],
++    });
++    if (result.getError()) {
++      if (this.#pageCorsOverride === override) {
++        await this.disablePageCorsOverride();
++      }
++      throw new Error('Unable to enable the page CORS override.');
++    }
++    if (this.#pageCorsOverride !== override) {
++      throw new Error('The active page or interception changed. CORS override was disabled.');
++    }
++    this.dispatchEventToListeners(MultitargetNetworkManager.Events.PAGE_CORS_OVERRIDE_CHANGED);
++  }
++
++  async disablePageCorsOverride(): Promise<void> {
++    const override = this.#pageCorsOverride;
++    if (!override) {
++      return;
++    }
++    this.#pageCorsOverride = null;
++    this.dispatchEventToListeners(MultitargetNetworkManager.Events.PAGE_CORS_OVERRIDE_CHANGED);
++    await override.manager.target().fetchAgent().invoke_disable();
++  }
++
++  handlePageCorsResponse(manager: NetworkManager, event: Protocol.Fetch.RequestPausedEvent): boolean {
++    const override = this.#pageCorsOverride;
++    if (!override || override.manager !== manager) {
++      return false;
++    }
++    if (this.#targetManager.scopeTarget() !== manager.target() ||
++        manager.target().model(RuntimeModel)?.defaultExecutionContext() !== override.context) {
++      void this.disablePageCorsOverride();
++      return false;
++    }
++    let action: PageCorsResponse|null;
++    try {
++      action = pageCorsResponse(override.scope, event);
++    } catch {
++      return false;
++    }
++    if (!action) {
++      return false;
++    }
++    const agent = manager.target().fetchAgent();
++    const result = action.kind === 'preflight' ?
++        agent.invoke_fulfillRequest({requestId: event.requestId, responseCode: 204, responseHeaders: action.headers}) :
++        agent.invoke_continueResponse({
++          requestId: event.requestId,
++          responseCode: event.responseStatusCode,
++          responsePhrase: event.responseStatusText,
++          responseHeaders: action.headers,
++        });
++    void result.then(response => {
++      if (response.getError()) {
++        void agent.invoke_continueRequest({requestId: event.requestId});
++      }
++    });
++    return true;
++  }
++
+   isIntercepting(): boolean {
+     return Boolean(this.#urlsForRequestInterceptor.size);
+   }
+@@ -2442,6 +2634,9 @@
+   setInterceptionHandlerForPatterns(
+       patterns: InterceptionPattern[], requestInterceptor: (arg0: InterceptedRequest) => Promise<void>): Promise<void> {
+     // Note: requestInterceptors may receive interception #requests for patterns they did not subscribe to.
++    if (patterns.length && this.#pageCorsOverride) {
++      void this.disablePageCorsOverride();
++    }
+     this.#urlsForRequestInterceptor.deleteAll(requestInterceptor);
+     for (const newPattern of patterns) {
+       this.#urlsForRequestInterceptor.set(requestInterceptor, newPattern);
+@@ -2465,7 +2660,9 @@
+     this.#updatingInterceptionPatternsPromise = null;
+     const promises = ([] as Array<Promise<unknown>>);
+     for (const agent of this.#fetchAgents) {
+-      promises.push(agent.invoke_enable({patterns: this.#urlsForRequestInterceptor.valuesArray()}));
++      if (this.#pageCorsOverride?.manager.target().fetchAgent() !== agent) {
++        promises.push(agent.invoke_enable({patterns: this.#urlsForRequestInterceptor.valuesArray()}));
++      }
+     }
+     this.dispatchEventToListeners(MultitargetNetworkManager.Events.INTERCEPTORS_CHANGED);
+     await Promise.all(promises);
+@@ -2524,6 +2721,7 @@
+     USER_AGENT_CHANGED = 'UserAgentChanged',
+     INTERCEPTORS_CHANGED = 'InterceptorsChanged',
+     REQUEST_INTERCEPTED = 'RequestIntercepted',
++    PAGE_CORS_OVERRIDE_CHANGED = 'PageCorsOverrideChanged',
+     REQUEST_FULFILLED = 'RequestFulfilled',
+   }
+ 
+@@ -2533,6 +2731,7 @@
+     [Events.USER_AGENT_CHANGED]: void;
+     [Events.INTERCEPTORS_CHANGED]: void;
+     [Events.REQUEST_INTERCEPTED]: string;
++    [Events.PAGE_CORS_OVERRIDE_CHANGED]: void;
+     [Events.REQUEST_FULFILLED]: Platform.DevToolsPath.UrlString;
+   }
+ }
+--- a/front_end/panels/network/NetworkPanel.ts
++++ b/front_end/panels/network/NetworkPanel.ts
+@@ -561,6 +561,20 @@
+       void UI.ViewManager.ViewManager.instance().showView('network.volta-http');
+     });
+     this.panelToolbar.appendToolbarItem(editRequest);
++    const pageCors = new UI.Toolbar.ToolbarButton('Page CORS override', undefined, 'Page CORS', 'volta-page-cors');
++    const networkManager = SDK.TargetManager.TargetManager.instance().getNetworkManager();
++    const updateCorsIndicator = (): void => {
++      const active = networkManager.pageCorsOverride();
++      pageCors.setText(active ? 'Page CORS: ON' : 'Page CORS');
++      pageCors.setTitle(active ? 'CORS override active for ' + active.destinationOrigin : 'Page CORS override');
++    };
++    networkManager.addEventListener(
++        SDK.NetworkManager.MultitargetNetworkManager.Events.PAGE_CORS_OVERRIDE_CHANGED, updateCorsIndicator);
++    updateCorsIndicator();
++    pageCors.addEventListener(UI.Toolbar.ToolbarButton.Events.CLICK, () => {
++      void UI.ViewManager.ViewManager.instance().showView('network.volta-page-cors');
++    });
++    this.panelToolbar.appendToolbarItem(pageCors);
+     this.panelToolbar.appendSeparator();
+ 
+     this.panelToolbar.appendToolbarItem(this.filterBar.filterButton());
+@@ -1526,7 +1540,7 @@
+       form.createChild('label').append(input, ' ', text);
+     };
+     checkbox('Use the inspected page cookies (same origin only)', this.#cookies);
+-    checkbox('Ignore CORS for this request only (isolated target, no browser cookies)', this.#ignoreCors);
++    checkbox('Isolated HTTP request (ignore CORS; no browser cookies)', this.#ignoreCors);
+     checkbox('Confirm repeat, potentially mutating request or CORS bypass', this.#confirm);
+     this.#ignoreCors.addEventListener('change', () => {
+       this.#cookies.checked = false;
+@@ -1541,7 +1555,7 @@
+       });
+     }
+     form.createChild('div').textContent =
+-        'Normal requests use page CORS/CSP. Ignore CORS uses a temporary hidden target with no browser cookies, ' +
++        'Normal requests use page CORS/CSP. Isolated HTTP request uses a temporary hidden target with no browser cookies, ' +
+         'outside the page CSP; the page security settings are not changed. Redirects are blocked.';
+     const actions = form.createChild('div');
+     Object.assign(actions.style, {display: 'flex', gap: '6px', flexWrap: 'wrap'});
+@@ -1766,3 +1780,100 @@
+     this.#output.textContent = response.headers.map(([name, value]) => name + ': ' + value).join('\n') + '\n\n' + body;
+   }
+ }
++
++
++export class PageCorsOverrideView extends UI.Widget.VBox {
++  static #instance: PageCorsOverrideView|undefined;
++  readonly #manager = SDK.TargetManager.TargetManager.instance().getNetworkManager();
++  readonly #origin = document.createElement('input');
++  readonly #consent = document.createElement('input');
++  readonly #enable = document.createElement('button');
++  readonly #disable = document.createElement('button');
++  readonly #status = document.createElement('div');
++  #busy = false;
++
++  static instance(): PageCorsOverrideView {
++    return this.#instance ??= new PageCorsOverrideView();
++  }
++
++  constructor() {
++    super();
++    const form = this.contentElement.createChild('div');
++    Object.assign(form.style, {
++      display: 'flex', flexDirection: 'column', gap: '8px', padding: '12px', overflow: 'auto', minHeight: '0',
++    });
++    const label = form.createChild('label');
++    Object.assign(label.style, {display: 'flex', flexDirection: 'column', gap: '4px'});
++    this.#origin.type = 'url';
++    this.#origin.placeholder = 'https://api.example.test:8443';
++    label.append('Exact destination origin (scheme, hostname and port)', this.#origin);
++    this.#consent.type = 'checkbox';
++    form.createChild('label').append(this.#consent, ' I want this tab to ignore CORS for that origin.');
++    form.createChild('div').textContent =
++        'Applies to future requests initiated by this tab’s main page to the exact origin. ' +
++        'Other targets and the page CSP are unchanged. Credentialed cross-origin responses are not newly granted. ' +
++        'The override ends on navigation, scope change, other request interception, closing this drawer or DevTools disconnect.';
++    form.createChild('div').textContent =
++        'The selected server will still receive requests, including preflight OPTIONS. ' +
++        'Only the browser CORS check is overridden; do not enable this for an untrusted destination.';
++    const buttons = form.createChild('div');
++    Object.assign(buttons.style, {display: 'flex', gap: '6px'});
++    this.#enable.textContent = 'Enable for this page';
++    this.#disable.textContent = 'Disable';
++    buttons.append(this.#enable, this.#disable);
++    this.#status.setAttribute('role', 'status');
++    form.append(this.#status);
++    this.#origin.addEventListener('input', () => {
++      this.#consent.checked = false;
++      this.#updateControls();
++    });
++    this.#consent.addEventListener('change', () => this.#updateControls());
++    this.#enable.addEventListener('click', () => {
++      void this.#activate();
++    });
++    this.#disable.addEventListener('click', () => {
++      void this.#manager.disablePageCorsOverride();
++    });
++    this.#manager.addEventListener(
++        SDK.NetworkManager.MultitargetNetworkManager.Events.PAGE_CORS_OVERRIDE_CHANGED, this.#updateControls, this);
++    this.#updateControls();
++  }
++
++  override willHide(): void {
++    void this.#manager.disablePageCorsOverride();
++    super.willHide();
++  }
++
++  async #activate(): Promise<void> {
++    if (!this.#consent.checked || this.#busy) {
++      return;
++    }
++    this.#consent.checked = false;
++    this.#busy = true;
++    const origin = this.#origin.value;
++    this.#updateControls();
++    let error = '';
++    try {
++      await this.#manager.enablePageCorsOverride(origin);
++    } catch (reason) {
++      error = String(reason);
++    } finally {
++      this.#busy = false;
++      this.#updateControls();
++      if (error) {
++        this.#status.textContent = error;
++      }
++    }
++  }
++
++  #updateControls(): void {
++    const active = this.#manager.pageCorsOverride();
++    this.#origin.disabled = this.#busy || Boolean(active);
++    this.#consent.disabled = this.#busy || Boolean(active);
++    this.#enable.disabled = this.#busy || Boolean(active) || !this.#consent.checked || !this.#origin.value.trim();
++    this.#disable.disabled = !active;
++    this.#status.textContent = active ?
++        'ACTIVE: ' + active.sourceOrigin + ' → ' + active.destinationOrigin :
++        this.#busy ? 'Enabling…' : 'Off. Browser CORS protection is active.';
++  }
++}
+--- a/front_end/panels/network/network-meta.ts
++++ b/front_end/panels/network/network-meta.ts
+@@ -284,6 +284,19 @@
+ });
+ 
+ UI.ViewManager.registerViewExtension({
++  location: UI.ViewManager.ViewLocationValues.DRAWER_VIEW,
++  id: 'network.volta-page-cors',
++  commandPrompt: i18n.i18n.lockedLazyString('Show page CORS override'),
++  title: i18n.i18n.lockedLazyString('Page CORS override'),
++  persistence: UI.ViewManager.ViewPersistence.CLOSEABLE,
++  order: 71,
++  async loadView() {
++    const Network = await loadNetworkModule();
++    return Network.NetworkPanel.PageCorsOverrideView.instance();
++  },
++});
++
++UI.ViewManager.registerViewExtension({
+   location: UI.ViewManager.ViewLocationValues.NETWORK_SIDEBAR,
+   id: 'network.search-network-tab',
+   commandPrompt: i18nLazyString(UIStrings.showSearch),

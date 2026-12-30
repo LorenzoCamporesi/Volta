@@ -1,0 +1,525 @@
+--- a/front_end/panels/network/NetworkPanel.ts
++++ b/front_end/panels/network/NetworkPanel.ts
+@@ -56,6 +56,7 @@
+ import * as MobileThrottling from '../mobile_throttling/mobile_throttling.js';
+ import * as Search from '../search/search.js';
+ 
++import {isForbiddenHeader} from './FetchHeaderCommenting.js';
+ import {Events, type RequestActivatedEvent, RequestPanelBehavior} from './NetworkDataGridNode.js';
+ import {NetworkItemView} from './NetworkItemView.js';
+ import {NetworkLogView} from './NetworkLogView.js';
+@@ -546,6 +547,21 @@
+     this.panelToolbar.appendToolbarItem(UI.Toolbar.Toolbar.createActionButton('network.clear'));
+     this.panelToolbar.appendSeparator();
+ 
++    const httpClient = new UI.Toolbar.ToolbarButton('New HTTP request', undefined, 'HTTP client', 'volta-http-client');
++    httpClient.addEventListener(UI.Toolbar.ToolbarButton.Events.CLICK, () => {
++      RequestComposer.instance().newDraft();
++      void UI.ViewManager.ViewManager.instance().showView('network.volta-http');
++    });
++    this.panelToolbar.appendToolbarItem(httpClient);
++    const editRequest = new UI.Toolbar.ToolbarButton(
++        'Edit selected request', undefined, 'Edit request', 'volta-edit-request');
++    editRequest.addEventListener(UI.Toolbar.ToolbarButton.Events.CLICK, () => {
++      void RequestComposer.instance().loadRequest(this.currentRequest);
++      void UI.ViewManager.ViewManager.instance().showView('network.volta-http');
++    });
++    this.panelToolbar.appendToolbarItem(editRequest);
++    this.panelToolbar.appendSeparator();
++
+     this.panelToolbar.appendToolbarItem(this.filterBar.filterButton());
+     updateSidebarToggle();
+     splitWidget.addEventListener(UI.SplitWidget.Events.SHOW_MODE_CHANGED, updateSidebarToggle);
+@@ -1173,3 +1189,391 @@
+     return new NetworkSearchScope(Logs.NetworkLog.NetworkLog.instance());
+   }
+ }
++
++export interface ComposerDraft {
++  method: string;
++  url: string;
++  headers: string;
++  body: string;
++  useCookies: boolean;
++  confirmed: boolean;
++  isRepeat: boolean;
++  capturedOrigin?: string;
++}
++
++export interface ComposerRequest {
++  method: string;
++  url: string;
++  headers: Array<[string, string]>;
++  body?: string;
++  credentials: 'same-origin'|'omit';
++}
++
++const COMPOSER_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
++const COMPOSER_BODY_LIMIT = 1024 * 1024;
++const COMPOSER_RESPONSE_LIMIT = 256 * 1024;
++
++export function validateComposerRequest(draft: ComposerDraft, pageOrigin: string): ComposerRequest {
++  const origin = new URL(pageOrigin);
++  if (!['http:', 'https:'].includes(origin.protocol)) {
++    throw new Error('Open an HTTP(S) page first.');
++  }
++  const url = new URL(draft.url, origin);
++  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
++    throw new Error('Enter an HTTP(S) URL without embedded credentials.');
++  }
++  if (draft.capturedOrigin && draft.capturedOrigin !== url.origin) {
++    throw new Error('A captured request cannot be moved to another origin. Start a new request instead.');
++  }
++  if (draft.useCookies && url.origin !== origin.origin) {
++    throw new Error('Cookies may only be used with the inspected page origin.');
++  }
++  if (!COMPOSER_METHODS.includes(draft.method)) {
++    throw new Error('Unsupported request method.');
++  }
++  if ((draft.isRepeat || !['GET', 'HEAD'].includes(draft.method)) && !draft.confirmed) {
++    throw new Error('Confirm before repeating or sending a potentially mutating request.');
++  }
++  if (draft.body && ['GET', 'HEAD'].includes(draft.method)) {
++    throw new Error('GET and HEAD requests cannot have a body.');
++  }
++  if (new TextEncoder().encode(draft.body).length > COMPOSER_BODY_LIMIT) {
++    throw new Error('Request body exceeds 1 MiB.');
++  }
++  const headers: Array<[string, string]> = [];
++  for (const line of draft.headers.split(/\r?\n/)) {
++    if (!line.trim()) {
++      continue;
++    }
++    const colon = line.indexOf(':');
++    if (colon < 1) {
++      throw new Error('Use one Name: value header per line.');
++    }
++    const name = line.slice(0, colon).trim();
++    const value = line.slice(colon + 1).trim();
++    if (isForbiddenHeader(name, value) || name.toLowerCase() === 'user-agent') {
++      throw new Error('Browser-controlled header: ' + name);
++    }
++    if (url.origin !== origin.origin && !['accept', 'content-type'].includes(name.toLowerCase())) {
++      throw new Error('Custom headers may only be sent to the inspected page origin.');
++    }
++    new Headers([[name, value]]);
++    headers.push([name, value]);
++  }
++  url.hash = '';
++  return {
++    method: draft.method,
++    url: url.href,
++    headers,
++    body: draft.body || undefined,
++    credentials: draft.useCookies ? 'same-origin' : 'omit',
++  };
++}
++
++export function buildComposerExpression(request: ComposerRequest, pageOrigin: string): string {
++  return `(async () => {
++    if (location.origin !== ${JSON.stringify(pageOrigin)}) {
++      throw new Error('The inspected page has changed.');
++    }
++    const request = ${JSON.stringify(request)};
++    const controller = new AbortController();
++    const timer = setTimeout(() => controller.abort(), 30000);
++    try {
++      const start = performance.now();
++      const response = await fetch(request.url, {
++        method: request.method, headers: request.headers, body: request.body,
++        credentials: request.credentials, mode: 'cors', redirect: 'error',
++        referrerPolicy: 'no-referrer', cache: 'no-store', signal: controller.signal,
++      });
++      const decoder = new TextDecoder();
++      const reader = response.body?.getReader();
++      let bytes = 0;
++      let body = '';
++      let truncated = false;
++      if (reader) {
++        while (true) {
++          const {done, value} = await reader.read();
++          if (done) {
++            break;
++          }
++          const remaining = ${COMPOSER_RESPONSE_LIMIT} - bytes;
++          body += decoder.decode(value.subarray(0, remaining), {stream: true});
++          bytes += value.length;
++          if (bytes >= ${COMPOSER_RESPONSE_LIMIT}) {
++            truncated = true;
++            void reader.cancel();
++            break;
++          }
++        }
++        body += decoder.decode();
++      }
++      return {status: response.status, statusText: response.statusText,
++        elapsed: Math.round(performance.now() - start),
++        headers: Array.from(response.headers.entries()), body, truncated};
++    } finally {
++      clearTimeout(timer);
++    }
++  })()`;
++}
++
++interface ComposerResponse {
++  status: number;
++  statusText: string;
++  elapsed: number;
++  headers: Array<[string, string]>;
++  body: string;
++  truncated: boolean;
++}
++
++export class RequestComposer extends UI.Widget.VBox {
++  static #instance: RequestComposer|undefined;
++  #method = document.createElement('select');
++  #url = document.createElement('input');
++  #headers = document.createElement('textarea');
++  #body = document.createElement('textarea');
++  #cookies = document.createElement('input');
++  #confirm = document.createElement('input');
++  #send = document.createElement('button');
++  #status = document.createElement('div');
++  #output = document.createElement('pre');
++  #context: SDK.RuntimeModel.ExecutionContext|null = null;
++  #capturedOrigin?: string;
++  #isRepeat = false;
++  #generation = 0;
++  #busy = false;
++  #loading = false;
++
++  static instance(): RequestComposer {
++    return this.#instance ??= new RequestComposer();
++  }
++
++  constructor() {
++    super();
++    const form = this.contentElement.createChild('div');
++    Object.assign(form.style, {
++      display: 'flex', flexDirection: 'column', gap: '6px', padding: '12px', overflow: 'auto', minHeight: '0',
++    });
++    const field = (name: string, input: HTMLElement): void => {
++      const label = form.createChild('label');
++      Object.assign(label.style, {display: 'flex', flexDirection: 'column', gap: '3px'});
++      label.append(name, input);
++      Object.assign(input.style, {
++        color: 'var(--sys-color-on-surface)', background: 'var(--sys-color-surface)',
++        border: '1px solid var(--sys-color-outline)', borderRadius: '4px', padding: '4px',
++      });
++    };
++    for (const method of COMPOSER_METHODS) {
++      this.#method.add(new Option(method, method));
++    }
++    this.#url.type = 'url';
++    this.#url.placeholder = 'https://example.test/api';
++    this.#headers.rows = 3;
++    this.#headers.placeholder = 'Content-Type: application/json';
++    this.#body.rows = 4;
++    field('Method', this.#method);
++    field('URL', this.#url);
++    field('Headers (one Name: value per line)', this.#headers);
++    field('Request body', this.#body);
++    const checkbox = (text: string, input: HTMLInputElement): void => {
++      input.type = 'checkbox';
++      form.createChild('label').append(input, ' ', text);
++    };
++    checkbox('Use the inspected page cookies (same origin only)', this.#cookies);
++    checkbox('Confirm repeat or potentially mutating request', this.#confirm);
++    form.createChild('div').textContent =
++        'Requests run in the inspected page. CORS and CSP apply; redirects are blocked. No credentials are copied.';
++    const actions = form.createChild('div');
++    Object.assign(actions.style, {display: 'flex', gap: '6px', flexWrap: 'wrap'});
++    const button = (label: string, callback: () => void): void => {
++      const element = actions.createChild('button');
++      element.textContent = label;
++      element.addEventListener('click', callback);
++    };
++    button('New request', () => this.newDraft());
++    button('Format JSON body', () => {
++      try {
++        this.#body.value = JSON.stringify(JSON.parse(this.#body.value), null, 2);
++      } catch {
++        this.#status.textContent = 'The body is not valid JSON.';
++      }
++    });
++    button('Edit cookies', () => {
++      void UI.ViewManager.ViewManager.instance().showView('resources');
++      this.#status.textContent = 'In Application, open Storage > Cookies and select the inspected origin.';
++    });
++    this.#send.textContent = 'Send';
++    this.#send.addEventListener('click', () => {
++      void this.#sendRequest();
++    });
++    actions.append(this.#send);
++    this.#status.setAttribute('role', 'status');
++    this.#output.style.whiteSpace = 'pre-wrap';
++    this.#output.style.overflowWrap = 'anywhere';
++    form.append(this.#status, this.#output);
++    const targetManager = SDK.TargetManager.TargetManager.instance();
++    targetManager.addScopeChangeListener(() => this.newDraft());
++    targetManager.addModelListener(
++        SDK.RuntimeModel.RuntimeModel, SDK.RuntimeModel.Events.ExecutionContextDestroyed, event => {
++          if (event.data === this.#context) {
++            this.newDraft();
++            this.#context = null;
++            this.#status.textContent = 'The page changed. Start a new request.';
++          }
++        });
++    this.newDraft();
++  }
++
++  #activeContext(): SDK.RuntimeModel.ExecutionContext|null {
++    const manager = SDK.TargetManager.TargetManager.instance();
++    return manager.scopeTarget()?.model(SDK.RuntimeModel.RuntimeModel)?.defaultExecutionContext() ?? null;
++  }
++
++  newDraft(): void {
++    this.#generation++;
++    this.#loading = false;
++    this.#send.disabled = this.#busy;
++    this.#context = this.#activeContext();
++    this.#capturedOrigin = undefined;
++    this.#isRepeat = false;
++    this.#method.value = 'GET';
++    this.#url.value = this.#context?.origin || '';
++    this.#headers.value = '';
++    this.#body.value = '';
++    this.#cookies.checked = false;
++    this.#confirm.checked = false;
++    this.#output.textContent = '';
++    this.#status.textContent = 'Ready. Nothing is sent until you select Send.';
++  }
++
++  async loadRequest(request: SDK.NetworkRequest.NetworkRequest|null): Promise<void> {
++    this.newDraft();
++    if (!request || !this.#context) {
++      this.#status.textContent = 'Select a request from the inspected page in Network first.';
++      return;
++    }
++    const requestTarget = SDK.NetworkManager.NetworkManager.forRequest(request)?.target();
++    if (requestTarget !== this.#context.target() || request.frameId !== this.#context.frameId) {
++      this.#status.textContent = 'Only requests from the current main page can be edited.';
++      return;
++    }
++    const generation = this.#generation;
++    this.#loading = true;
++    this.#send.disabled = true;
++    try {
++      const url = new URL(request.url());
++      if (!['http:', 'https:'].includes(url.protocol) || !COMPOSER_METHODS.includes(request.requestMethod)) {
++        throw new Error('Unsupported captured request.');
++      }
++      this.#capturedOrigin = url.origin;
++      this.#isRepeat = true;
++      this.#method.value = request.requestMethod;
++      this.#url.value = url.href;
++      this.#headers.value = request.requestHeaders()
++                                .filter(({name}) => ['accept', 'content-type'].includes(name.toLowerCase()))
++                                .map(({name, value}) => name + ': ' + value)
++                                .join('\n');
++      this.#status.textContent = 'Captured request loaded. Cookies and other headers are not imported.';
++      const body = await request.requestFormData();
++      if (generation === this.#generation && this.#activeContext() === this.#context && body && !this.#body.value &&
++          !['GET', 'HEAD'].includes(this.#method.value)) {
++        if (new TextEncoder().encode(body).length <= COMPOSER_BODY_LIMIT) {
++          this.#body.value = body;
++        } else {
++          this.#status.textContent = 'Captured body exceeds 1 MiB and was not imported.';
++        }
++      }
++    } catch (error) {
++      if (generation === this.#generation) {
++        this.#status.textContent = String(error);
++      }
++    } finally {
++      if (generation === this.#generation) {
++        this.#loading = false;
++        this.#send.disabled = this.#busy;
++      }
++    }
++  }
++
++  async #sendRequest(): Promise<void> {
++    if (this.#busy || this.#loading) {
++      return;
++    }
++    this.#output.textContent = '';
++    if (!this.#context || this.#activeContext() !== this.#context) {
++      this.#status.textContent = 'The inspected page changed. Start a new request.';
++      return;
++    }
++    try {
++      const request = validateComposerRequest({
++        method: this.#method.value,
++        url: this.#url.value,
++        headers: this.#headers.value,
++        body: this.#body.value,
++        useCookies: this.#cookies.checked,
++        confirmed: this.#confirm.checked,
++        isRepeat: this.#isRepeat,
++        capturedOrigin: this.#capturedOrigin,
++      }, this.#context.origin);
++      this.#confirm.checked = false;
++      this.#isRepeat = true;
++      this.#busy = true;
++      this.#send.disabled = true;
++      this.#status.textContent = 'Sending…';
++      const generation = this.#generation;
++      const context = this.#context;
++      if (!context.frameId) {
++        throw new Error('The inspected page has no frame.');
++      }
++      const world = await context.target().pageAgent().invoke_createIsolatedWorld({
++        frameId: context.frameId,
++        worldName: 'volta-http-composer',
++      });
++      if (generation !== this.#generation || this.#activeContext() !== context) {
++        return;
++      }
++      if (world.getError()) {
++        throw new Error('Unable to prepare the request context.');
++      }
++      const isolatedContext = context.runtimeModel.executionContext(world.executionContextId);
++      if (!isolatedContext?.uniqueId) {
++        throw new Error('The isolated request context is unavailable.');
++      }
++      const result = await isolatedContext.evaluate({
++        expression: buildComposerExpression(request, context.origin),
++        returnByValue: true,
++        silent: true,
++        allowUnsafeEvalBlockedByCSP: false,
++      }, false, true);
++      if (generation !== this.#generation) {
++        return;
++      }
++      if (this.#activeContext() !== this.#context) {
++        this.newDraft();
++        this.#status.textContent = 'The page changed. Response discarded.';
++        return;
++      }
++      if ('error' in result || result.exceptionDetails) {
++        this.#status.textContent =
++            'Request failed. Check CORS, CSP, connectivity, redirects or timeout in Network.';
++        return;
++      }
++      const response = result.object.value as ComposerResponse;
++      this.#status.textContent = response.status + ' ' + response.statusText + ' · ' + response.elapsed + ' ms' +
++          (response.truncated ? ' · Body truncated at 256 KiB' : '');
++      let body = response.body;
++      if (!response.truncated) {
++        try {
++          body = JSON.stringify(JSON.parse(body), null, 2);
++        } catch {
++          body = response.body;
++        }
++      }
++      this.#output.textContent = response.headers.map(([name, value]) => name + ': ' + value).join('\n') + '\n\n' + body;
++    } catch (error) {
++      this.#status.textContent = String(error);
++    } finally {
++      this.#busy = false;
++      this.#send.disabled = this.#loading;
++    }
++  }
++}
+--- a/front_end/panels/network/NetworkPanel.test.ts
++++ b/front_end/panels/network/NetworkPanel.test.ts
+@@ -484,3 +484,76 @@
+     });
+   });
+ });
++
++describe('Volta HTTP request composer', () => {
++  const pageOrigin = 'https://app.example.test';
++  const base: Network.NetworkPanel.ComposerDraft = {
++    method: 'GET',
++    url: pageOrigin + '/api',
++    headers: '',
++    body: '',
++    useCookies: false,
++    confirmed: false,
++    isRepeat: false,
++  };
++
++  it('omits cookies by default and supports explicit same-origin cookie use', () => {
++    assert.strictEqual(Network.NetworkPanel.validateComposerRequest(base, pageOrigin).credentials, 'omit');
++    assert.strictEqual(
++        Network.NetworkPanel.validateComposerRequest({...base, useCookies: true}, pageOrigin).credentials,
++        'same-origin');
++    assert.throws(
++        () => Network.NetworkPanel.validateComposerRequest(
++            {...base, useCookies: true, url: 'https://other.example.test'}, pageOrigin),
++        'Cookies may only be used');
++  });
++
++  it('never sends browser-controlled headers or moves captured drafts to another server', () => {
++    assert.throws(
++        () => Network.NetworkPanel.validateComposerRequest({...base, headers: 'Cookie: sample=1'}, pageOrigin),
++        'Browser-controlled header');
++    assert.throws(
++        () => Network.NetworkPanel.validateComposerRequest(
++            {...base, url: 'https://other.example.test', capturedOrigin: pageOrigin}, pageOrigin),
++        'cannot be moved');
++    assert.throws(
++        () => Network.NetworkPanel.validateComposerRequest(
++            {...base, url: 'https://other.example.test', headers: 'Authorization: secret'}, pageOrigin),
++        'Custom headers may only be sent');
++  });
++
++  it('requires explicit confirmation before mutation or replay', () => {
++    assert.throws(
++        () => Network.NetworkPanel.validateComposerRequest({...base, method: 'POST'}, pageOrigin), 'Confirm before');
++    assert.throws(
++        () => Network.NetworkPanel.validateComposerRequest({...base, isRepeat: true}, pageOrigin), 'Confirm before');
++    assert.strictEqual(
++        Network.NetworkPanel.validateComposerRequest(
++            {...base, method: 'POST', confirmed: true, body: '{"sample":1}'}, pageOrigin).body,
++        '{"sample":1}');
++  });
++
++  it('validates body, URL and headers and blocks browser-only methods', () => {
++    assert.throws(() => Network.NetworkPanel.validateComposerRequest({...base, body: 'hello'}, pageOrigin), 'GET');
++    assert.throws(
++        () => Network.NetworkPanel.validateComposerRequest({...base, url: 'file:///tmp/sample'}, pageOrigin), 'HTTP(S)');
++    assert.throws(
++        () => Network.NetworkPanel.validateComposerRequest({...base, url: 'https://user:pass@app.example.test'},
++                                                           pageOrigin),
++        'embedded credentials');
++    assert.throws(
++        () => Network.NetworkPanel.validateComposerRequest({...base, headers: 'no colon'}, pageOrigin), 'Name: value');
++    assert.throws(
++        () => Network.NetworkPanel.validateComposerRequest({...base, method: 'CONNECT'}, pageOrigin),
++        'Unsupported request method');
++  });
++
++  it('builds a browser-scoped request with blocked redirects and bounded response buffering', () => {
++    const request = Network.NetworkPanel.validateComposerRequest(base, pageOrigin);
++    const expression = Network.NetworkPanel.buildComposerExpression(request, pageOrigin);
++    assert.include(expression, 'redirect: \'error\'');
++    assert.include(expression, 'location.origin !==');
++    assert.include(expression, '262144 - bytes');
++    assert.include(expression, 'mode: \'cors\'');
++  });
++});
+--- a/front_end/panels/network/network-meta.ts
++++ b/front_end/panels/network/network-meta.ts
+@@ -271,6 +271,19 @@
+ });
+ 
+ UI.ViewManager.registerViewExtension({
++  location: UI.ViewManager.ViewLocationValues.DRAWER_VIEW,
++  id: 'network.volta-http',
++  commandPrompt: i18n.i18n.lockedLazyString('Show HTTP client'),
++  title: i18n.i18n.lockedLazyString('HTTP client'),
++  persistence: UI.ViewManager.ViewPersistence.CLOSEABLE,
++  order: 70,
++  async loadView() {
++    const Network = await loadNetworkModule();
++    return Network.NetworkPanel.RequestComposer.instance();
++  },
++});
++
++UI.ViewManager.registerViewExtension({
+   location: UI.ViewManager.ViewLocationValues.NETWORK_SIDEBAR,
+   id: 'network.search-network-tab',
+   commandPrompt: i18nLazyString(UIStrings.showSearch),

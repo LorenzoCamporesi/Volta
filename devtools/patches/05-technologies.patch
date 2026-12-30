@@ -1,0 +1,343 @@
+--- a/front_end/panels/elements/ElementsPanel.ts
++++ b/front_end/panels/elements/ElementsPanel.ts
+@@ -170,6 +170,220 @@
+ 
+ export const DEFAULT_COMPUTED_STYLES_DEBOUNCE_MS = 100;
+ 
++type VoltaPageScan = {
++  technologies: Array<{name: string, evidence: string}>,
++  accessibility: Array<{name: string, count: number}>,
++  sampled: boolean,
++};
++
++export function scanVoltaDocument(doc: Document): VoltaPageScan {
++  const elements = Array.from(doc.querySelectorAll('*')).slice(0, 2000);
++  const resources = Array.from(doc.querySelectorAll('script[src], link[href]')).slice(0, 500);
++  const paths = resources.flatMap(element => {
++    try {
++      return [new URL(element.getAttribute('src') || element.getAttribute('href') || '', doc.baseURI)];
++    } catch {
++      return [];
++    }
++  });
++  const generator = doc.querySelector('meta[name="generator" i]')?.getAttribute('content') || '';
++  const technologies: VoltaPageScan['technologies'] = [];
++  function detect(name: string, evidence: string, matches: boolean): void {
++    if (matches) {
++      technologies.push({name, evidence});
++    }
++  }
++  const asset = (pattern: RegExp): boolean => paths.some(url => pattern.test(url.pathname));
++  const host = (domain: string): boolean =>
++      paths.some(url => url.hostname === domain || url.hostname.endsWith('.' + domain));
++  const marker = (selector: string): boolean => elements.some(element => element.matches(selector));
++  detect('Next.js', 'Document marker or static asset', marker('#__NEXT_DATA__') || asset(/\/_next\/static\//));
++  detect('Nuxt', 'Document marker or static asset', marker('#__NUXT_DATA__') || asset(/\/_nuxt\//));
++  detect('Astro', 'Document marker or static asset', marker('astro-island') || asset(/\/_astro\//));
++  detect('SvelteKit', 'Document marker', marker('[data-sveltekit-preload-data]'));
++  detect('Angular', 'Document marker', marker('[ng-version]'));
++  detect('React', 'Document marker or named asset', marker('[data-reactroot]') ||
++      asset(/\/(?:react|react-dom)(?:[.-][\w.-]+)?\.js$/i));
++  detect('Vue', 'Document marker or named asset', marker('[data-v-app]') || asset(/\/vue(?:[.-][\w.-]+)?\.js$/i));
++  detect('Alpine.js', 'Document marker', marker('[x-data]'));
++  detect('jQuery', 'Named asset', asset(/\/jquery(?:[.-][\w.-]+)?\.js$/i));
++  detect('Bootstrap', 'Named asset', asset(/\/bootstrap(?:[.-][\w.-]+)?\.(?:css|js)$/i));
++  detect('WordPress', 'Generator metadata or static asset', /wordpress/i.test(generator) ||
++      asset(/\/wp-(?:content|includes)\//));
++  detect('Drupal', 'Generator metadata or document marker', /drupal/i.test(generator) ||
++      marker('[data-drupal-selector]'));
++  detect('Shopify', 'Known asset host', host('cdn.shopify.com'));
++  detect('Webflow', 'Generator metadata or document marker', /webflow/i.test(generator) || marker('[data-wf-site]'));
++  detect('Google Tag Manager', 'Known asset host', host('googletagmanager.com'));
++  detect('Google Analytics', 'Known asset host', host('google-analytics.com'));
++  const accessibility: VoltaPageScan['accessibility'] = [];
++  const issue = (name: string, count: number): void => {
++    if (count > 0) {
++      accessibility.push({name, count});
++    }
++  };
++  const relevant = (element: Element): boolean => !element.closest('[hidden], [inert], [aria-hidden="true"]');
++  const ids = new Set<string>();
++  let duplicateIds = 0;
++  let missingAlt = 0;
++  let missingLabels = 0;
++  for (const element of elements) {
++    if (element.id) {
++      if (ids.has(element.id)) {
++        duplicateIds++;
++      }
++      ids.add(element.id);
++    }
++    if (!relevant(element)) {
++      continue;
++    }
++    if (element.matches('img:not([alt]):not([role="presentation"]):not([role="none"])')) {
++      missingAlt++;
++    }
++    if (element.matches('input:not([type="hidden"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]), select, textarea')) {
++      const field = element as HTMLInputElement|HTMLSelectElement|HTMLTextAreaElement;
++      const labelledBy = (field.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
++      const hasLabel = Boolean(field.getAttribute('aria-label')?.trim() || field.title.trim() ||
++          Array.from(field.labels || []).some(label => label.textContent?.trim()) ||
++          labelledBy.some(id => doc.getElementById(id)?.textContent?.trim()));
++      if (!hasLabel) {
++        missingLabels++;
++      }
++    }
++  }
++  issue('Missing document language (add a valid lang attribute)', Number(!doc.documentElement?.lang.trim()));
++  issue('Missing document title (add a descriptive title)', Number(!doc.title.trim()));
++  issue('Images without alt attributes (provide alt text or an empty alt for decoration)', missingAlt);
++  issue('Form fields without a detected label (associate a label or accessible name)', missingLabels);
++  issue('Duplicate IDs (make each ID unique)', duplicateIds);
++  return {
++    technologies,
++    accessibility,
++    sampled: doc.querySelectorAll('*').length > elements.length ||
++        doc.querySelectorAll('script[src], link[href]').length > resources.length,
++  };
++}
++
++class VoltaPageInspectionView extends UI.View.SimpleView {
++  readonly #status: HTMLElement;
++  readonly #results: HTMLElement;
++  #generation = 0;
++
++  constructor(readonly targetManager: SDK.TargetManager.TargetManager, revealAccessibility: () => void) {
++    super({title: i18n.i18n.lockedString('Technologies'), viewId: 'volta-technologies'});
++    this.registerRequiredCSS(elementsPanelStyles);
++    const container = this.contentElement.createChild('div', 'volta-page-inspection');
++    const description = container.createChild('p');
++    description.textContent =
++        'Inspect local document markers and asset names, and run basic accessibility checks. No external lookup.';
++    const buttons = container.createChild('div', 'volta-inspection-actions');
++    const scanButton = buttons.createChild('button');
++    scanButton.textContent = 'Scan page';
++    scanButton.addEventListener('click', () => void this.#scan());
++    const axButton = buttons.createChild('button');
++    axButton.textContent = 'Accessibility tree';
++    axButton.addEventListener('click', revealAccessibility);
++    const lighthouseButton = buttons.createChild('button');
++    lighthouseButton.textContent = 'Lighthouse audit';
++    lighthouseButton.addEventListener('click', () => {
++      void UI.ViewManager.ViewManager.instance().showView('lighthouse');
++    });
++    this.#status = container.createChild('p');
++    this.#status.setAttribute('role', 'status');
++    this.#results = container.createChild('div');
++    this.reset();
++  }
++
++  reset(): void {
++    this.#generation++;
++    this.#results.replaceChildren();
++    this.#status.textContent = 'Select Scan page to inspect the current document.';
++  }
++
++  override wasShown(): void {
++    super.wasShown();
++    this.reset();
++  }
++
++  override willHide(): void {
++    this.reset();
++    super.willHide();
++  }
++
++  async #scan(): Promise<void> {
++    this.reset();
++    const generation = this.#generation;
++    const target = this.targetManager.primaryPageTarget();
++    const frame = target?.model(SDK.ResourceTreeModel.ResourceTreeModel)?.mainFrame;
++    if (!target || !frame || !/^https?:\/\//i.test(frame.url)) {
++      this.#status.textContent = 'Select an HTTP or HTTPS page first.';
++      return;
++    }
++    const loaderId = frame.loaderId;
++    const current = (): boolean => generation === this.#generation &&
++        this.targetManager.primaryPageTarget() === target && this.targetManager.isInScope(target) &&
++        frame.loaderId === loaderId;
++    this.#status.textContent = 'Inspecting page…';
++    try {
++      const world = await target.pageAgent().invoke_createIsolatedWorld({
++        frameId: frame.id, worldName: 'volta-page-inspection',
++      });
++      if (!current()) {
++        if (generation === this.#generation) {
++          this.reset();
++        }
++        return;
++      }
++      if (world.getError()) {
++        throw new Error('Isolated world unavailable');
++      }
++      const result = await target.runtimeAgent().invoke_evaluate({
++        expression: `(${scanVoltaDocument.toString()})(document)`,
++        contextId: world.executionContextId,
++        returnByValue: true,
++        silent: true,
++        timeout: 1000,
++      });
++      if (!current()) {
++        if (generation === this.#generation) {
++          this.reset();
++        }
++        return;
++      }
++      if (result.getError() || result.exceptionDetails || !result.result.value) {
++        throw new Error('Page inspection unavailable');
++      }
++      const scan = result.result.value as VoltaPageScan;
++      this.#status.textContent = scan.sampled ? 'Partial scan: up to 2,000 elements and 500 assets.' :
++                                               'Local scan complete.';
++      this.#renderSection('Detected technologies', scan.technologies.map(item => item.name + ' — ' + item.evidence),
++                          'No known markers found. This does not rule out other technologies.');
++      this.#renderSection('Basic accessibility checks', scan.accessibility.map(item => item.count + ' × ' + item.name),
++                          'No issues detected by these basic checks.');
++      const note = this.#results.createChild('p');
++      note.textContent =
++          'Technology detections are heuristic. Accessibility checks are not a complete audit; use the accessibility tree and Lighthouse for more detail.';
++    } catch {
++      if (generation === this.#generation) {
++        this.#status.textContent = 'The page could not be inspected. Select Scan page to retry.';
++      }
++    }
++  }
++
++  #renderSection(title: string, entries: string[], empty: string): void {
++    const heading = this.#results.createChild('h3');
++    heading.textContent = title;
++    if (!entries.length) {
++      this.#results.createChild('p').textContent = empty;
++      return;
++    }
++    const list = this.#results.createChild('ul');
++    for (const entry of entries) {
++      list.createChild('li').textContent = entry;
++    }
++  }
++}
++
+ export class ElementsPanel extends UI.Panel.Panel implements UI.SearchableView.Searchable,
+                                                              SDK.TargetManager.SDKModelObserver<SDK.DOMModel.DOMModel>,
+                                                              UI.View.ViewLocationResolver {
+@@ -201,6 +415,7 @@
+   private omitDefaultSelection?: boolean;
+   private notFirstInspectElement?: boolean;
+   sidebarPaneView?: UI.View.TabbedViewLocation;
++  #voltaInspectionView?: VoltaPageInspectionView;
+   private stylesViewToReveal?: UI.View.SimpleView;
+   private nodeInsertedTaskRunner = {
+     queue: Promise.resolve(),
+@@ -439,6 +654,7 @@
+ 
+     this.#domTreeWidget.modelRemoved(domModel);
+     if (!domModel.parentModel()) {
++      this.#voltaInspectionView?.reset();
+       this.#domTreeWidget.detach();
+     }
+ 
+@@ -475,6 +691,7 @@
+   private onPrimaryPageChanged(
+       event: Common.EventTarget.EventTargetEvent<
+           {frame: SDK.ResourceTreeModel.ResourceTreeFrame, type: SDK.ResourceTreeModel.PrimaryPageChangeType}>): void {
++    this.#voltaInspectionView?.reset();
+     const {frame, type} = event.data;
+     if (type === SDK.ResourceTreeModel.PrimaryPageChangeType.ACTIVATION) {
+       const domModel = frame.resourceTreeModel().target().model(SDK.DOMModel.DOMModel);
+@@ -1171,6 +1388,8 @@
+     this.stylesViewToReveal = stylesView;
+ 
+     this.sidebarPaneView.appendApplicableItems('elements-sidebar');
++    this.#voltaInspectionView = new VoltaPageInspectionView(this.#targetManager, () => this.showAccessibilityTree());
++    this.sidebarPaneView.appendView(this.#voltaInspectionView);
+     const extensionSidebarPanes = PanelCommon.ExtensionServer.ExtensionServer.instance().sidebarPanes();
+     for (let i = 0; i < extensionSidebarPanes.length; ++i) {
+       this.addExtensionSidebarPane(extensionSidebarPanes[i]);
+--- a/front_end/panels/elements/ElementsPanel.test.ts
++++ b/front_end/panels/elements/ElementsPanel.test.ts
+@@ -995,3 +995,34 @@
+     panel.detach();
+   });
+ });
++
++describe('Volta page inspection', () => {
++  it('detects local technology evidence without exposing asset URLs', () => {
++    const doc = document.implementation.createHTMLDocument('Example');
++    doc.documentElement.lang = 'en';
++    doc.body.innerHTML = '<script src="https://example.test/_next/static/chunk.js?private=secret"></script>' +
++        '<div ng-version="20.0"></div><script src="https://cdn.shopify.com/file.js"></script>';
++    const result = Elements.ElementsPanel.scanVoltaDocument(doc);
++    assert.deepEqual(result.technologies.map(item => item.name), ['Next.js', 'Angular', 'Shopify']);
++    assert.notInclude(JSON.stringify(result), 'secret');
++    assert.deepEqual(result.accessibility, []);
++  });
++
++  it('finds basic accessibility problems without reporting personal field values', () => {
++    const doc = document.implementation.createHTMLDocument('');
++    doc.body.innerHTML = '<img><img alt=""><img hidden><input value="private">' +
++        '<label for="labelled">Name</label><input id="labelled">' +
++        '<input aria-labelledby="unknown"><input aria-label="Name">' +
++        '<div id="duplicate"></div><div id="duplicate"></div>';
++    const result = Elements.ElementsPanel.scanVoltaDocument(doc);
++    assert.deepEqual(result.accessibility.map(item => item.count), [1, 1, 1, 2, 1]);
++    assert.notInclude(JSON.stringify(result), 'private');
++    assert.notInclude(JSON.stringify(result), 'duplicate"');
++  });
++
++  it('marks oversized documents as partial', () => {
++    const doc = document.implementation.createHTMLDocument('Example');
++    doc.body.innerHTML = '<div></div>'.repeat(2001);
++    assert.isTrue(Elements.ElementsPanel.scanVoltaDocument(doc).sampled);
++  });
++});
+--- a/front_end/panels/elements/elementsPanel.css
++++ b/front_end/panels/elements/elementsPanel.css
+@@ -83,3 +83,47 @@
+ .computed-styles-wrapper {
+   flex-shrink: 0;
+ }
++
++.volta-page-inspection {
++  padding: 8px;
++  overflow: auto;
++  overflow-wrap: anywhere;
++
++  h3 {
++    font-size: inherit;
++    margin-block: 12px 4px;
++  }
++
++  p {
++    margin: 0 0 8px;
++  }
++
++  ul {
++    padding-inline-start: 20px;
++    margin-block: 4px 12px;
++  }
++
++  li {
++    margin-block: 4px;
++  }
++}
++
++.volta-inspection-actions {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 6px;
++  margin-block-end: 8px;
++
++  button {
++    background: var(--sys-color-cdt-base-container);
++    color: var(--sys-color-on-surface);
++    border: 1px solid var(--sys-color-divider);
++    border-radius: 4px;
++    padding: 4px 8px;
++    cursor: pointer;
++  }
++
++  button:focus-visible {
++    outline: 2px solid var(--sys-color-primary);
++  }
++}
