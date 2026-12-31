@@ -53,6 +53,18 @@ embedding, not this overlay.
 
 ## Package the app
 
+If the branch's engine key does not have a published build, do not use the
+nearest-engine fallback with an overlay. For local Apple Silicon preview only,
+the matching published Chromium 159.0.8154.58 framework used to validate this
+patch set is `engine-3eb653102f0b` from `ardia-browser/ardia`. Download the
+`ArdiaCore-3eb653102f0b.tar.xz` release asset, verify its SHA256
+`3a6d2fbe0e74a17d87c18577ab090dccc12939dea777ab1eb21bd8c784cf99f0`, and extract
+it with `tar -xJf` into a fresh directory. Set `ARDIACORE_FRAMEWORK` to the
+extracted `Chromium Framework.framework` and leave `VOLTA_LOCAL_ENGINE` unset
+(or zero). The overlay still verifies the exact engine binary and resource pack.
+This explicit framework is for local testing, not proof of a release engine
+matching the HEAD's key.
+
 After reviewing the build and overlay hash:
 
 ```bash
@@ -73,6 +85,15 @@ is configured, existing builds continue to package the unmodified stock frontend
 Windows and Linux packagers are not wired up yet. Test macOS launch and DevTools interaction before shipping an overlay; passing offline packer and hosted frontend tests is not equivalent to runtime verification in Volta. The existing profile safety gate still applies.
 
 ## Feature scope
+
+Network adds visible, combinable quick filters: method, exact observed hostname,
+HTTP response class (1xx–5xx), failed/blocked/cancelled, in-progress (including
+open SSE/WebSocket), pending without status, and completed request duration
+(<100 ms, 100–499 ms, 500–999 ms, 1–<5 s, ≥5 s). The native text/type/time-range
+filters remain available; the quick selectors intersect with those filters.
+Grouping by frame, domain, and method is independent of filtering. The HTTP
+composer and Page CORS drawers keep controls at readable intrinsic heights and
+scroll their own contents in short or narrow layouts.
 
 Network captures new WebSocket and EventSource frames even if the opening handshake happened before DevTools attached, with unknown connection metadata labeled as such. Chromium does not expose the body of an already-running Fetch SSE request until that request is tracked by Network; the late-attachment fallback does not fabricate it. Existing Fetch SSE capture remains available for requests observed from their start.
 

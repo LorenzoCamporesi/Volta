@@ -1,0 +1,200 @@
+--- a/front_end/panels/network/NetworkPanel.ts
++++ b/front_end/panels/network/NetworkPanel.ts
+@@ -1485,6 +1485,34 @@
+   }, signal);
+ }
+ 
++// DevTools drawers can be shorter than their contents. Only the form viewport may
++// shrink; preserving every row's intrinsic height keeps the controls readable.
++function createScrollableDrawerForm(content: HTMLElement): HTMLDivElement {
++  const form = content.createChild('div');
++  Object.assign(form.style, {
++    display: 'flex', flexDirection: 'column', flex: '1 1 0', gap: '8px', padding: '12px',
++    boxSizing: 'border-box', minHeight: '0', minWidth: '0', overflowY: 'auto', overflowX: 'hidden',
++  });
++  return form;
++}
++
++function drawerFormRow<K extends keyof HTMLElementTagNameMap>(form: HTMLElement, tag: K): HTMLElementTagNameMap[K] {
++  const row = form.createChild(tag);
++  Object.assign(row.style, {flex: '0 0 auto', minWidth: '0', overflowWrap: 'anywhere'});
++  return row;
++}
++
++function drawerCheckbox(form: HTMLElement, input: HTMLInputElement, text: string): void {
++  input.type = 'checkbox';
++  Object.assign(input.style, {flex: '0 0 auto', width: '16px', height: '16px', marginTop: '2px'});
++  const label = drawerFormRow(form, 'label');
++  Object.assign(label.style, {display: 'flex', flexDirection: 'row', alignItems: 'flex-start', gap: '6px'});
++  const caption = document.createElement('span');
++  caption.style.minWidth = '0';
++  caption.textContent = text;
++  label.append(input, caption);
++}
++
+ export class RequestComposer extends UI.Widget.VBox {
+   static #instance: RequestComposer|undefined;
+   #method = document.createElement('select');
+@@ -1511,18 +1539,19 @@
+ 
+   constructor() {
+     super();
+-    const form = this.contentElement.createChild('div');
+-    Object.assign(form.style, {
+-      display: 'flex', flexDirection: 'column', gap: '6px', padding: '12px', overflow: 'auto', minHeight: '0',
+-    });
++    const form = createScrollableDrawerForm(this.contentElement);
+     const field = (name: string, input: HTMLElement): void => {
+-      const label = form.createChild('label');
++      const label = drawerFormRow(form, 'label');
+       Object.assign(label.style, {display: 'flex', flexDirection: 'column', gap: '3px'});
+       label.append(name, input);
+       Object.assign(input.style, {
++        flex: '0 0 auto', minWidth: '0', maxWidth: '100%', minHeight: '24px', boxSizing: 'border-box',
+         color: 'var(--sys-color-on-surface)', background: 'var(--sys-color-surface)',
+         border: '1px solid var(--sys-color-outline)', borderRadius: '4px', padding: '4px',
+       });
++      if (input instanceof HTMLTextAreaElement) {
++        input.style.resize = 'vertical';
++      }
+     };
+     for (const method of COMPOSER_METHODS) {
+       this.#method.add(new Option(method, method));
+@@ -1536,13 +1565,9 @@
+     field('URL', this.#url);
+     field('Headers (one Name: value per line)', this.#headers);
+     field('Request body', this.#body);
+-    const checkbox = (text: string, input: HTMLInputElement): void => {
+-      input.type = 'checkbox';
+-      form.createChild('label').append(input, ' ', text);
+-    };
+-    checkbox('Use the inspected page cookies (same origin only)', this.#cookies);
+-    checkbox('Isolated HTTP request (ignore CORS; no browser cookies)', this.#ignoreCors);
+-    checkbox('Confirm repeat, potentially mutating request or CORS bypass', this.#confirm);
++    drawerCheckbox(form, this.#cookies, 'Use the inspected page cookies (same origin only)');
++    drawerCheckbox(form, this.#ignoreCors, 'Isolated HTTP request (ignore CORS; no browser cookies)');
++    drawerCheckbox(form, this.#confirm, 'Confirm repeat, potentially mutating request or CORS bypass');
+     this.#ignoreCors.addEventListener('change', () => {
+       this.#cookies.checked = false;
+       this.#cookies.disabled = this.#ignoreCors.checked;
+@@ -1555,10 +1580,10 @@
+         this.#confirm.checked = false;
+       });
+     }
+-    form.createChild('div').textContent =
++    drawerFormRow(form, 'div').textContent =
+         'Normal requests use page CORS/CSP. Isolated HTTP request uses a temporary hidden target with no browser cookies, ' +
+         'outside the page CSP; the page security settings are not changed. Redirects are blocked.';
+-    const actions = form.createChild('div');
++    const actions = drawerFormRow(form, 'div');
+     Object.assign(actions.style, {display: 'flex', gap: '6px', flexWrap: 'wrap'});
+     const button = (label: string, callback: () => void): void => {
+       const element = actions.createChild('button');
+@@ -1585,6 +1610,8 @@
+     this.#status.setAttribute('role', 'status');
+     this.#output.style.whiteSpace = 'pre-wrap';
+     this.#output.style.overflowWrap = 'anywhere';
++    Object.assign(this.#status.style, {flex: '0 0 auto', overflowWrap: 'anywhere'});
++    Object.assign(this.#output.style, {flex: '0 0 auto', minWidth: '0', margin: '0'});
+     form.append(this.#status, this.#output);
+     const targetManager = SDK.TargetManager.TargetManager.instance();
+     targetManager.addScopeChangeListener(() => this.newDraft());
+@@ -1800,33 +1827,30 @@
+ 
+   constructor() {
+     super();
+-    const form = this.contentElement.createChild('div');
+-    Object.assign(form.style, {
+-      display: 'flex', flexDirection: 'column', gap: '8px', padding: '12px', overflow: 'auto', minHeight: '0',
+-    });
+-    const label = form.createChild('label');
++    const form = createScrollableDrawerForm(this.contentElement);
++    const label = drawerFormRow(form, 'label');
+     Object.assign(label.style, {display: 'flex', flexDirection: 'column', gap: '4px'});
+     this.#origin.type = 'url';
+     this.#origin.placeholder = 'https://api.example.test:8443';
++    Object.assign(this.#origin.style, {flex: '0 0 auto', minWidth: '0', minHeight: '24px', boxSizing: 'border-box'});
+     label.append('Exact destination origin (scheme, hostname and port)', this.#origin);
+-    this.#consent.type = 'checkbox';
+-    form.createChild('label').append(this.#consent, ' I want this tab to ignore CORS for that origin.');
+-    this.#credentials.type = 'checkbox';
+-    form.createChild('label').append(
+-        this.#credentials, ' Allow credentialed requests and reads for that origin (trusted development server only)');
+-    form.createChild('div').textContent =
++    drawerCheckbox(form, this.#consent, 'I want this tab to ignore CORS for that origin.');
++    drawerCheckbox(
++        form, this.#credentials, 'Allow credentialed requests and reads for that origin (trusted development server only)');
++    drawerFormRow(form, 'div').textContent =
+         'Applies to future requests initiated by this tab’s main page to the exact origin. ' +
+         'Other targets and the page CSP are unchanged. Credentials are not newly permitted unless explicitly selected; browser cookie rules still apply. ' +
+         'The override ends on navigation, scope change, other request interception, closing this drawer or DevTools disconnect.';
+-    form.createChild('div').textContent =
++    drawerFormRow(form, 'div').textContent =
+         'The selected server will still receive requests, including preflight OPTIONS. ' +
+         'Only the browser CORS check is overridden; do not enable this for an untrusted destination.';
+-    const buttons = form.createChild('div');
+-    Object.assign(buttons.style, {display: 'flex', gap: '6px'});
++    const buttons = drawerFormRow(form, 'div');
++    Object.assign(buttons.style, {display: 'flex', gap: '6px', flexWrap: 'wrap'});
+     this.#enable.textContent = 'Enable for this page';
+     this.#disable.textContent = 'Disable';
+     buttons.append(this.#enable, this.#disable);
+     this.#status.setAttribute('role', 'status');
++    Object.assign(this.#status.style, {flex: '0 0 auto', overflowWrap: 'anywhere'});
+     form.append(this.#status);
+     this.#origin.addEventListener('input', () => {
+       this.#consent.checked = false;
+--- a/front_end/panels/network/NetworkPanel.test.ts
++++ b/front_end/panels/network/NetworkPanel.test.ts
+@@ -10,6 +10,7 @@
+ import * as SDK from '../../core/sdk/sdk.js';
+ import * as Logs from '../../models/logs/logs.js';
+ import * as Tracing from '../../services/tracing/tracing.js';
++import {renderElementIntoDOM} from '../../testing/DOMHelpers.js';
+ import {
+   createTarget,
+   describeWithEnvironment,
+@@ -639,3 +640,43 @@
+     });
+   });
+ });
++
++
++describeWithEnvironment('Network drawer forms', () => {
++  const cases = [
++    ['HTTP client', () => new Network.NetworkPanel.RequestComposer(), 'Send'],
++    ['Page CORS', () => new Network.NetworkPanel.PageCorsOverrideView(), 'Enable for this page'],
++  ] as const;
++
++  for (const [name, createView, action] of cases) {
++    it(`keeps ${name} rows readable and scrollable in a short, narrow drawer`, () => {
++      const view = createView();
++      renderElementIntoDOM(view, {width: 340, height: 150, includeCommonStyles: true});
++      try {
++        const form = view.contentElement.firstElementChild;
++        assert.instanceOf(form, HTMLDivElement);
++        assert.isAbove(form.scrollHeight, form.clientHeight);
++        assert.isAtMost(form.scrollWidth, form.clientWidth + 1);
++        const rows = [...form.children].filter(row => row.getBoundingClientRect().height > 0);
++        for (let i = 1; i < rows.length; i++) {
++          assert.isAtLeast(rows[i].getBoundingClientRect().top + 1, rows[i - 1].getBoundingClientRect().bottom);
++        }
++        for (const control of form.querySelectorAll('input, select, textarea')) {
++          const rect = control.getBoundingClientRect();
++          assert.isAtLeast(rect.height, 15, 'Control must not collapse vertically');
++          const row = control.closest('label');
++          assert.exists(row);
++          assert.isAtMost(rect.bottom, row.getBoundingClientRect().bottom + 1);
++        }
++        form.scrollTop = form.scrollHeight;
++        const button = [...form.querySelectorAll('button')].find(element => element.textContent === action);
++        assert.exists(button);
++        assert.isAtLeast(form.scrollTop, 1);
++        assert.isAtLeast(button.getBoundingClientRect().top + 1, form.getBoundingClientRect().top);
++        assert.isAtMost(button.getBoundingClientRect().bottom, form.getBoundingClientRect().bottom + 1);
++      } finally {
++        view.detach();
++      }
++    });
++  }
++});

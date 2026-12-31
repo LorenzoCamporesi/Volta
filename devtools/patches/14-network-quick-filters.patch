@@ -1,0 +1,376 @@
+--- a/front_end/panels/network/NetworkLogView.ts
++++ b/front_end/panels/network/NetworkLogView.ts
+@@ -594,6 +594,7 @@
+   private readonly textFilterUI: UI.FilterBar.TextFilterUI;
+   private readonly invertFilterUI: UI.FilterBar.CheckboxFilterUI;
+   private readonly moreFiltersDropDownUI: MoreFiltersDropDownUI|undefined;
++  private readonly quickFiltersUI: NetworkQuickFiltersUI;
+   private readonly resourceCategoryFilterUI: UI.FilterBar.NamedBitSetFilterUI;
+   private readonly filterParser: TextUtils.TextUtils.FilterParser;
+   private readonly suggestionBuilder: UI.FilterSuggestionBuilder.FilterSuggestionBuilder;
+@@ -713,6 +714,10 @@
+       this.updateGroupByFrame();
+     });
+ 
++    this.quickFiltersUI = new NetworkQuickFiltersUI();
++    this.quickFiltersUI.addEventListener(UI.FilterBar.FilterUIEvents.FILTER_CHANGED, this.filterChanged, this);
++    filterBar.addFilter(this.quickFiltersUI);
++
+     this.resourceCategoryFilterUI =
+         new UI.FilterBar.NamedBitSetFilterUI(filterItems, this.networkResourceTypeFiltersSetting);
+     UI.ARIAUtils.setLabel(this.resourceCategoryFilterUI.element(), i18nString(UIStrings.requestTypesToInclude));
+@@ -1142,6 +1147,7 @@
+   }
+ 
+   async resetFilter(): Promise<void> {
++    this.quickFiltersUI.reset();
+     this.textFilterUI.clear();
+   }
+ 
+@@ -1558,6 +1564,7 @@
+ 
+     for (const node of staleNodes) {
+       const request = node.request();
++      this.quickFiltersUI.observeRequest(request);
+       const isFilteredOut = !this.applyFilter(request);
+       if (isFilteredOut) {
+         if (node === this.hoveredNodeInternal) {
+@@ -1645,6 +1652,7 @@
+       this.activeGroupLookup.reset();
+     }
+     this.staleRequests.clear();
++    this.quickFiltersUI.resetObservedValues();
+     this.resetSuggestionBuilder();
+ 
+     this.mainRequestLoadTime = -1;
+@@ -1659,6 +1667,7 @@
+ 
+   // TODO(crbug.com/1477668)
+   setTextFilterValue(filterString: string): void {
++    this.quickFiltersUI.reset();
+     this.textFilterUI.setValue(filterString);
+     this.networkHideDataURLSetting.set(false);
+     this.networkShowBlockedCookiesOnlySetting.set(false);
+@@ -2253,6 +2262,9 @@
+   }
+ 
+   private applyFilter(request: SDK.NetworkRequest.NetworkRequest): boolean {
++    if (!this.quickFiltersUI.accept(request)) {
++      return false;
++    }
+     if (this.timeFilter && !this.timeFilter(request)) {
+       return false;
+     }
+@@ -2948,6 +2960,166 @@
+ 
+ export type Filter = (request: SDK.NetworkRequest.NetworkRequest) => boolean;
+ 
++// These selectors are independent of grouping and the native text/type filters.
++class NetworkQuickFiltersUI extends Common.ObjectWrapper.ObjectWrapper<UI.FilterBar.FilterUIEventTypes>
++    implements UI.FilterBar.FilterUI {
++  private readonly filterElement: HTMLDivElement;
++  private readonly method: HTMLSelectElement;
++  private readonly domain: HTMLSelectElement;
++  private readonly status: HTMLSelectElement;
++  private readonly duration: HTMLSelectElement;
++  private readonly methods = new Set<string>();
++  private readonly domains = new Set<string>();
++  private readonly standardMethods = ['CONNECT', 'DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT', 'TRACE'];
++
++  constructor() {
++    super();
++    this.filterElement = document.createElement('div');
++    this.filterElement.classList.add('volta-network-quick-filters');
++    Object.assign(this.filterElement.style, {
++      display: 'flex', flexWrap: 'wrap', gap: '4px', minWidth: '0', maxWidth: '100%', padding: '2px',
++    });
++    this.method = this.createSelect('method', 'Method', '140px');
++    this.domain = this.createSelect('domain', 'Domain', '180px');
++    this.status = this.createSelect('status', 'Status', '170px');
++    this.duration = this.createSelect('duration', 'Time', '170px');
++    for (const method of this.standardMethods) {
++      this.addObservedValue(this.method, this.methods, method);
++    }
++    for (const [value, label] of [
++      ['1xx', '1xx'], ['2xx', '2xx'], ['3xx', '3xx'], ['4xx', '4xx'], ['5xx', '5xx'],
++      ['failed', 'Failed / blocked / cancelled'], ['in-progress', 'In progress'],
++      ['pending', 'Pending (no status)'], ['no-status', 'No HTTP status'],
++    ]) {
++      this.appendOption(this.status, value, `Status: ${label}`);
++    }
++    for (const [value, label] of [
++      ['under-100', '< 100 ms'], ['100-499', '100–499 ms'], ['500-999', '500–999 ms'],
++      ['1000-4999', '1–< 5 s'], ['5000-plus', '≥ 5 s'],
++    ]) {
++      this.appendOption(this.duration, value, `Time: ${label}`);
++    }
++    this.duration.title = i18n.i18n.lockedString('Total duration of completed requests (rounded to milliseconds)');
++  }
++
++  private createSelect(name: string, label: string, maxWidth: string): HTMLSelectElement {
++    const select = this.filterElement.createChild('select', 'chrome-select');
++    select.dataset.voltaQuickFilter = name;
++    select.style.maxWidth = maxWidth;
++    UI.ARIAUtils.setLabel(select, i18n.i18n.lockedString(`Filter by ${label.toLowerCase()}`));
++    this.appendOption(select, '', `${label}: all`);
++    select.addEventListener('change', () => this.dispatchEventToListeners(UI.FilterBar.FilterUIEvents.FILTER_CHANGED));
++    return select;
++  }
++
++  private appendOption(select: HTMLSelectElement, value: string, label: string): HTMLOptionElement {
++    const option = select.createChild('option');
++    option.value = value;
++    option.textContent = i18n.i18n.lockedString(label);
++    return option;
++  }
++
++  private addObservedValue(select: HTMLSelectElement, values: Set<string>, value: string): void {
++    if (!value || values.has(value)) {
++      return;
++    }
++    values.add(value);
++    const prefix = select === this.method ? 'Method' : 'Domain';
++    const option = this.appendOption(select, value, `${prefix}: ${value}`);
++    // Add each newly observed value once, in lexical order, without rebuilding the
++    // menu or changing the user's selection while a request is being updated.
++    for (let i = 1; i < select.options.length - 1; ++i) {
++      if (select.options[i].value.localeCompare(value) > 0) {
++        select.insertBefore(option, select.options[i]);
++        break;
++      }
++    }
++  }
++
++  observeRequest(request: SDK.NetworkRequest.NetworkRequest): void {
++    this.addObservedValue(this.method, this.methods, request.requestMethod);
++    this.addObservedValue(this.domain, this.domains, request.domain);
++  }
++
++  resetObservedValues(): void {
++    // Clearing the network log also clears stale suggestions. Retain the current
++    // selections so clearing or navigating does not silently disable a filter.
++    const method = this.method.value;
++    const domain = this.domain.value;
++    this.method.options.length = 1;
++    this.domain.options.length = 1;
++    this.methods.clear();
++    this.domains.clear();
++    for (const value of this.standardMethods) {
++      this.addObservedValue(this.method, this.methods, value);
++    }
++    this.addObservedValue(this.method, this.methods, method);
++    this.addObservedValue(this.domain, this.domains, domain);
++    this.method.value = method;
++    this.domain.value = domain;
++  }
++
++  reset(): void {
++    if (!this.isActive()) {
++      return;
++    }
++    for (const select of [this.method, this.domain, this.status, this.duration]) {
++      select.value = '';
++    }
++    this.dispatchEventToListeners(UI.FilterBar.FilterUIEvents.FILTER_CHANGED);
++  }
++
++  isActive(): boolean {
++    return Boolean(this.method.value || this.domain.value || this.status.value || this.duration.value);
++  }
++
++  element(): HTMLDivElement {
++    return this.filterElement;
++  }
++
++  accept(request: SDK.NetworkRequest.NetworkRequest): boolean {
++    if ((this.method.value && this.method.value !== request.requestMethod) ||
++        (this.domain.value && this.domain.value !== request.domain)) {
++      return false;
++    }
++    if (this.status.value) {
++      // A transport failure (including cancellation, CORS or browser blocking) is
++      // distinct from a normal HTTP 4xx/5xx response. A live stream may already
++      // have a valid HTTP status before it finishes; it should match that class.
++      const failed = request.failed || request.canceled || request.wasBlocked() || Boolean(request.corsErrorStatus());
++      let statusClass = 'no-status';
++      if (failed) {
++        statusClass = 'failed';
++      } else if (request.statusCode >= 100 && request.statusCode < 600) {
++        statusClass = `${Math.floor(request.statusCode / 100)}xx`;
++      } else if (!request.finished) {
++        statusClass = 'pending';
++      }
++      if (this.status.value === 'in-progress') {
++        if (failed || request.finished) {
++          return false;
++        }
++      } else if (this.status.value !== statusClass) {
++        return false;
++      }
++    }
++    if (this.duration.value) {
++      // Use the finished request's total duration, not its TTFB or an estimate
++      // for a still-open connection. Unknown timings never match a time bucket.
++      if (!request.finished || request.duration < 0 || !Number.isFinite(request.duration)) {
++        return false;
++      }
++      const milliseconds = Math.round(request.duration * 1000);
++      const durationBucket = milliseconds < 100 ? 'under-100' : milliseconds < 500 ? '100-499' :
++          milliseconds < 1000 ? '500-999' : milliseconds < 5000 ? '1000-4999' : '5000-plus';
++      if (this.duration.value !== durationBucket) {
++        return false;
++      }
++    }
++    return true;
++  }
++}
++
+ export class MoreFiltersDropDownUI extends Common.ObjectWrapper.ObjectWrapper<UI.FilterBar.FilterUIEventTypes>
+     implements UI.FilterBar.FilterUI {
+   private readonly filterElement: HTMLDivElement;
+--- a/front_end/panels/network/NetworkLogView.test.ts
++++ b/front_end/panels/network/NetworkLogView.test.ts
+@@ -878,6 +878,133 @@
+     return {urlNotOverridden, urlHeaderOverridden, urlContentOverridden, urlHeaderAndContentOverridden};
+   }
+ 
++  function quickFilter(filterBar: UI.FilterBar.FilterBar, name: string, value: string): void {
++    const select = filterBar.element.querySelector<HTMLSelectElement>(`[data-volta-quick-filter="${name}"]`);
++    assert.exists(select);
++    assert.include(Array.from(select.options, option => option.value), value);
++    select.value = value;
++    select.dispatchEvent(new Event('change', {bubbles: true}));
++  }
++
++  function visibleRequestUrls(): Array<string|undefined> {
++    return networkLogView.columns().dataGrid().rootNode().children.map(
++        n => (n as Network.NetworkDataGridNode.NetworkNode).request()?.url());
++  }
++
++  it('combines method, exact domain, status and duration with the native text and resource filters', () => {
++    function makeRequest(url: string, method: string, code: number, durationMs: number,
++                         resourceType = Common.ResourceType.resourceTypes.Fetch) {
++      const request = createNetworkRequest(url, {finished: true});
++      request.requestMethod = method;
++      request.statusCode = code;
++      request.setIssueTime(1, 1);
++      request.endTime = 1 + durationMs / 1000;
++      request.setResourceType(resourceType);
++      return request;
++    }
++    const match = makeRequest('https://api.example.com/match', 'POST', 201, 600);
++    makeRequest('https://api.example.com/wrong-method-match', 'GET', 201, 600);
++    makeRequest('https://other.api.example.com/match', 'POST', 201, 600);
++    makeRequest('https://api.example.com/wrong-status-match', 'POST', 404, 600);
++    makeRequest('https://api.example.com/wrong-duration-match', 'POST', 201, 90);
++    makeRequest('https://api.example.com/another', 'POST', 201, 600);
++    makeRequest('https://api.example.com/document-match', 'POST', 201, 600, Common.ResourceType.resourceTypes.Document);
++    const {filterBar} = createEnvironment();
++    networkLogView.setTextFilterValue('match');
++    const typeSetting = Common.Settings.Settings.instance().createSetting<Record<string, boolean>>(
++        'network-resource-type-filters', {});
++    typeSetting.set({[Common.ResourceType.resourceCategories.XHR.name]: true});
++    quickFilter(filterBar, 'method', 'POST');
++    quickFilter(filterBar, 'domain', 'api.example.com');
++    quickFilter(filterBar, 'status', '2xx');
++    quickFilter(filterBar, 'duration', '500-999');
++    assert.deepEqual(visibleRequestUrls(), [match.url()]);
++    assert.isTrue(filterBar.hasActiveFilter());
++    assert.strictEqual(Common.Settings.Settings.instance().createSetting('network-text-filter', '').get(), 'match');
++    assert.isTrue(typeSetting.get()[Common.ResourceType.resourceCategories.XHR.name]);
++  });
++
++  it('distinguishes HTTP response classes from transport failures, cancellation, blocking and pending requests', () => {
++    const cases = [
++      {name: 'switching', code: 101, finished: false},
++      {name: 'stream', code: 200, finished: false},
++      {name: 'redirect', code: 302, finished: true},
++      {name: 'not-found', code: 404, finished: true},
++      {name: 'unavailable', code: 503, finished: true},
++      {name: 'pending', code: 0, finished: false},
++      {name: 'done-without-status', code: 0, finished: true},
++    ];
++    for (const {name, code, finished} of cases) {
++      const request = createNetworkRequest(`https://example.com/${name}`, {finished});
++      request.statusCode = code;
++    }
++    const failed = createNetworkRequest('https://example.com/failed', {finished: true});
++    failed.statusCode = 200;
++    failed.failed = true;
++    const cancelled = createNetworkRequest('https://example.com/cancelled', {finished: true});
++    cancelled.canceled = true;
++    const blocked = createNetworkRequest('https://example.com/blocked', {finished: true});
++    blocked.setBlockedReason(Protocol.Network.BlockedReason.Csp);
++    const {filterBar} = createEnvironment();
++    for (const [value, name] of [
++      ['1xx', 'switching'], ['2xx', 'stream'], ['3xx', 'redirect'], ['4xx', 'not-found'], ['5xx', 'unavailable'],
++      ['pending', 'pending'], ['no-status', 'done-without-status'],
++    ]) {
++      quickFilter(filterBar, 'status', value);
++      assert.deepEqual(visibleRequestUrls(), [`https://example.com/${name}`]);
++    }
++    quickFilter(filterBar, 'status', 'in-progress');
++    assert.sameMembers(visibleRequestUrls(), ['https://example.com/switching', 'https://example.com/stream',
++                                             'https://example.com/pending']);
++    quickFilter(filterBar, 'status', 'failed');
++    assert.sameMembers(visibleRequestUrls(), [failed.url(), cancelled.url(), blocked.url()]);
++    quickFilter(filterBar, 'status', '');
++    assert.isFalse(filterBar.hasActiveFilter());
++  });
++
++  it('uses non-overlapping duration buckets and excludes incomplete or unknown timings', () => {
++    for (const durationMs of [0, 99, 100, 499, 500, 999, 1000, 4999, 5000, 9000]) {
++      const request = createNetworkRequest(`https://example.com/${durationMs}`, {finished: true});
++      request.setIssueTime(1, 1);
++      request.endTime = 1 + durationMs / 1000;
++    }
++    createNetworkRequest('https://example.com/unknown', {finished: true});
++    const pending = createNetworkRequest('https://example.com/pending', {});
++    pending.setIssueTime(1, 1);
++    pending.endTime = 2;
++    const {filterBar} = createEnvironment();
++    for (const [value, times] of [
++      ['under-100', [0, 99]], ['100-499', [100, 499]], ['500-999', [500, 999]],
++      ['1000-4999', [1000, 4999]], ['5000-plus', [5000, 9000]],
++    ] as Array<[string, number[]]>) {
++      quickFilter(filterBar, 'duration', value);
++      assert.sameMembers(visibleRequestUrls(), times.map(time => `https://example.com/${time}`));
++    }
++  });
++
++  it('refreshes quick-filter results and observed method/domain choices when a request updates', async () => {
++    const {filterBar} = createEnvironment();
++    quickFilter(filterBar, 'status', 'pending');
++    const request = createNetworkRequest('https://new.example.com/resource', {});
++    request.requestMethod = 'PROPFIND';
++    await RenderCoordinator.done();
++    assert.deepEqual(visibleRequestUrls(), [request.url()]);
++    quickFilter(filterBar, 'method', 'PROPFIND');
++    quickFilter(filterBar, 'domain', 'new.example.com');
++    request.statusCode = 200;
++    request.setIssueTime(1, 1);
++    request.endTime = 1.65;
++    request.finished = true;
++    networkLog.dispatchEventToListeners(Logs.NetworkLog.Events.RequestUpdated, {request});
++    await RenderCoordinator.done();
++    assert.isEmpty(visibleRequestUrls());
++    quickFilter(filterBar, 'status', '2xx');
++    quickFilter(filterBar, 'duration', '500-999');
++    assert.deepEqual(visibleRequestUrls(), [request.url()]);
++    await networkLogView.resetFilter();
++    assert.isFalse(filterBar.hasActiveFilter());
++  });
++
+   it('can apply filter - has-overrides:yes', async () => {
+     const {urlHeaderOverridden, urlContentOverridden, urlHeaderAndContentOverridden} = createOverrideRequests();
+ 
+@@ -1900,8 +2027,7 @@
+ 
+ function createNetworkLogView(filterBar?: UI.FilterBar.FilterBar): Network.NetworkLogView.NetworkLogView {
+   if (!filterBar) {
+-    filterBar = {addFilter: () => {}, filterButton: () => ({addEventListener: () => {}}), addDivider: () => {}} as
+-        unknown as UI.FilterBar.FilterBar;
++    filterBar = new UI.FilterBar.FilterBar('network-panel', true);
+   }
+   return new Network.NetworkLogView.NetworkLogView(
+       filterBar, document.createElement('div'),
