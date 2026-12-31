@@ -32,3 +32,21 @@ committed artifact, detection of corrupted/stale artifacts and verification
 that all other resources and aliases remain unchanged. The source engine was
 not modified. Native macOS build and launch still require testing on a Mac.
 The actual builder entry point was also exercised with a platform stub: default selection, paired overrides, linked/mock/Intel/framework-only exclusions, missing artifacts, and hash mismatches.
+
+
+## Per-connection stream export
+
+The standalone frontend and Network unit target compiled. All ten
+ResourceWebSocketFrameView browser unit cases passed, including three new cases:
+exact raw WebSocket payloads/direction/opcode/mask/error, SSE event IDs,
+names and multiline data with late-attachment metadata, and empty capture
+isolation. A hosted compiled frontend connected to real headless Chromium 158
+downloaded and parsed actual JSON files from the EventStream and Messages
+toolbar buttons. Two late-attached synthetic connections produced independent
+exports, including a binary WebSocket frame, incoming/outgoing text and
+multiline SSE. Direction filtering and clearing the displayed rows did not
+discard retained captured events from the export; subsequent events were
+included on the next export. WSS uses the same WebSocket frame path, tested
+with a WSS URL in the unit case; TLS transport was not part of the hosted test.
+The overlay was regenerated against the actual pinned macOS engine and all six
+packer tests and selection checks passed. Native macOS save dialog not tested.

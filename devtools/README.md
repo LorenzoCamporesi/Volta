@@ -117,6 +117,17 @@ scroll their own contents in short or narrow layouts.
 
 Network captures new WebSocket and EventSource frames even if the opening handshake happened before DevTools attached, with unknown connection metadata labeled as such. Chromium does not expose the body of an already-running Fetch SSE request until that request is tracked by Network; the late-attachment fallback does not fabricate it. Existing Fetch SSE capture remains available for requests observed from their start.
 
+The download button in Network → EventStream (SSE) and Network → Messages
+(WebSocket, including WSS) exports a JSON snapshot of the selected connection's
+retained events in capture order, independent of filters or cleared rows. SSE
+includes event name, ID, exact raw data and timestamp; WebSocket includes
+direction, opcode, mask, raw text/base64 payload or error and timestamp. The
+file records whether attachment was late, and the URL is null if unknown;
+timestamps use the DevTools pseudo-wall-time clock. No missed pre-attachment
+events are invented. The export is initiated explicitly, uses the native
+DevTools save flow, and does not send anything to a server. Raw event data may
+contain secrets; the button tooltip warns about this.
+
 The HTTP composer and cookie editor keep the native browser protections enabled by default. Page CORS is a separate, explicit DevTools override for one inspected tab, main-frame origin and exact destination origin (scheme, hostname and port). It affects future page requests, not completed requests. The toolbar indicates when it is on; it ends on navigation, target change, closing its drawer, other interception or DevTools disconnect. Credentialed responses require separate opt-in (normal browser cookie policies remain in force); redirects, other origins and tabs, page CSP and private-network checks are not relaxed. An isolated one-shot HTTP composer request is also available without automatic cookies. Technologies uses local heuristics rather than remote detection or a framework-specific plugin. Accessibility provides preliminary checks, with native accessibility tree and Lighthouse tools available.
 
 ## Checks
