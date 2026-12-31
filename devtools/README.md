@@ -2,7 +2,7 @@
 
 The source patches in `patches/` apply to Chromium DevTools frontend
 `40da9a2f224cd64c35cc55d804891e70885339ba`, the revision pinned by Chromium
-159.0.8154.58. They are not Chromium C++ changes. This optional development
+159.0.8154.58. They are not Chromium C++ changes. This macOS arm64
 packaging path uses the genuine Chromium resource pack and does not change the
 engine cache, binary, security settings, or DevTools runtime origin.
 
@@ -65,13 +65,32 @@ extracted `Chromium Framework.framework` and leave `VOLTA_LOCAL_ENGINE` unset
 This explicit framework is for local testing, not proof of a release engine
 matching the HEAD's key.
 
-After reviewing the build and overlay hash:
+For normal Apple Silicon packaging, the reviewed overlay is already committed
+in `devtools/overlays/macos-arm64.json`, with its expected digest in
+`devtools/overlays/macos-arm64.sha256`. No manual artifact download or overlay
+environment variables are needed:
 
 ```bash
-export VOLTA_DEVTOOLS_OVERLAY="$PWD/target/volta-devtools-overlay/overlay.json"
-export VOLTA_DEVTOOLS_OVERLAY_SHA256="$(shasum -a 256 "$VOLTA_DEVTOOLS_OVERLAY" | awk '{print $1}')"
+unset VOLTA_DEVTOOLS_OVERLAY VOLTA_DEVTOOLS_OVERLAY_SHA256
 bash scripts/build-orlo-macos.sh
 ```
+
+This still requires an exact compatible engine (see the explicit local framework
+instructions above if the current HEAD's engine is not published). The builder
+verifies the checked-in artifact and its source patch hashes before compiling
+the app. To regenerate it after changing a patch or engine, run the standalone
+build above, review and test the new output, replace both checked-in files, and
+commit them with the relevant source changes:
+
+```bash
+cp target/volta-devtools-overlay/overlay.json devtools/overlays/macos-arm64.json
+shasum -a 256 devtools/overlays/macos-arm64.json | awk '{print $1}' > devtools/overlays/macos-arm64.sha256
+node --test devtools/repack.test.mjs
+```
+
+For separate local experiments only, setting both `VOLTA_DEVTOOLS_OVERLAY` and
+`VOLTA_DEVTOOLS_OVERLAY_SHA256` still overrides the committed artifact. A single
+variable, missing artifact, stale patch set or mismatched hash fails closed.
 
 The macOS builder validates the pinned revision, engine binary SHA256, exact
 base pack SHA256, source patch set SHA256, per-resource original and replacement
@@ -79,8 +98,9 @@ SHA256, and expected output SHA256 before modifying only its cloned framework.
 The overlay requires the paired artifact SHA256, cannot be used with a linked
 or absent framework, rejects the nearest-engine fallback, and is applied before
 normal signing. The explicit artifact hash provides integrity, not a signature;
-do not use artifacts from third parties or unreviewed sources. If no overlay
-is configured, existing builds continue to package the unmodified stock frontend.
+do not use artifacts from third parties or unreviewed sources. Framework-only resolution and linked/mock packages do not auto-select the
+overlay. Intel macOS builds retain the stock frontend until an exact verified
+Intel overlay is available.
 
 Windows and Linux packagers are not wired up yet. Test macOS launch and DevTools interaction before shipping an overlay; passing offline packer and hosted frontend tests is not equivalent to runtime verification in Volta. The existing profile safety gate still applies.
 
@@ -103,8 +123,12 @@ The HTTP composer and cookie editor keep the native browser protections enabled 
 
 ```bash
 node --test devtools/repack.test.mjs
-VOLTA_TEST_ENGINE_PACK="/path/to/exact/resources.pak" node --test devtools/repack.test.mjs
+VOLTA_TEST_ENGINE_PACK="/path/to/exact/resources.pak" \
+VOLTA_TEST_ENGINE_BINARY="/path/to/exact/Chromium Framework" \
+node --test devtools/repack.test.mjs
 ```
 
-The optional second test checks a real version-159 pack and the isolation of a
-replacement of the known network resource; it does not build the frontend.
+The default tests verify the committed artifact against its digest, patch set
+and decoded resource hashes. With the optional real engine paths, tests also
+verify a roundtrip and application of the complete committed overlay, preserving
+every unrelated resource and alias. They do not build the frontend.

@@ -18,3 +18,17 @@ Reproduced the reported HTTP editor compression with the prior compiled frontend
 ## Quick filters
 
 Added four browser unit tests for intersection with the native text/type filters, exact hostname matching, status classes and in-progress streams, duration bucket boundaries and unknown timing, and request updates/reset. All four passed together with the two drawer layout tests in the browser test runner on headless Chromium 158 (6/6). Actual compiled hosted DevTools was also exercised against synthetic requests across 127.0.0.1 and localhost: combined POST + exact hostname + 2xx + 500–999 ms returned only the synthetic slow POST; 4xx/5xx returned only the expected requests, hostname filtering selected only localhost, and in-progress showed only the two already-open SSE/WebSocket connections. Clearing selectors restored the complete list. No source changes affect request execution.
+
+
+## Versioned artifact
+
+The exact tested Apple Silicon overlay is checked in with its SHA256. The builder
+automatically selects it for a cloned arm64 framework unless an explicit
+artifact and checksum are provided. Verification of digest, patch provenance
+and decoded replacement bytes runs before compilation; the existing engine,
+base pack and output checks still run before signing. Six packer tests passed
+with the actual engine binary and resource pack, including application of the
+committed artifact, detection of corrupted/stale artifacts and verification
+that all other resources and aliases remain unchanged. The source engine was
+not modified. Native macOS build and launch still require testing on a Mac.
+The actual builder entry point was also exercised with a platform stub: default selection, paired overrides, linked/mock/Intel/framework-only exclusions, missing artifacts, and hash mismatches.

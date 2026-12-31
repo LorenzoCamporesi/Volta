@@ -86,9 +86,9 @@ Environment:
   ARDIA_ENGINE_CACHE   Where prebuilt engines are kept, one folder per key (<key:12>-mac-x64 for Intel)
                        (default: ~/Library/Caches/ardia-engines)
   VOLTA_DEVTOOLS_OVERLAY
-                       Verified, locally built DevTools overlay JSON (bundled framework only)
+                       Optional override of the checked-in macOS arm64 DevTools overlay (bundled framework only)
   VOLTA_DEVTOOLS_OVERLAY_SHA256
-                       Required SHA256 of the overlay artifact
+                       Required SHA256 when overriding the checked-in artifact
   ARDIA_STRICT_ENGINE  1 for --strict-engine
   ARDIA_ENGINE_GH_DEADLINE
                        Seconds the gh fallback may take to download the engine after curl fails (default 1800)
@@ -186,11 +186,21 @@ done
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 overlay="${VOLTA_DEVTOOLS_OVERLAY:-}"
 overlay_hash="${VOLTA_DEVTOOLS_OVERLAY_SHA256:-}"
+# Use the versioned artifact for real Apple Silicon packages. Do not select
+# it for framework resolution, linked/mock packaging or other CPU builds.
+if [[ -z "$overlay" && -z "$overlay_hash" && $bundle_framework -eq 1 && $link -eq 0 && $print_framework -eq 0 && "${arch:-arm64}" == arm64 ]]; then
+  overlay="$repo/devtools/overlays/macos-arm64.json"
+  [[ -f "$overlay" && -f "$repo/devtools/overlays/macos-arm64.sha256" ]] || fail "Versioned DevTools overlay or checksum missing"
+  overlay_hash="$(cat "$repo/devtools/overlays/macos-arm64.sha256")"
+fi
 if [[ -n "$overlay" || -n "$overlay_hash" ]]; then
   [[ -n "$overlay" && "$overlay_hash" =~ ^[a-f0-9]{64}$ ]] || fail "DevTools overlay and SHA256 required together"
   [[ $bundle_framework -eq 1 && $link -eq 0 ]] || fail "DevTools overlay requires a cloned framework"
   [[ $dry -eq 1 || -f "$overlay" ]] || fail "DevTools overlay not found"
   command -v node >/dev/null || fail "DevTools overlay requires Node.js"
+  if [[ $dry -eq 0 ]]; then
+    node "$repo/devtools/repack.mjs" verify "$overlay" "$overlay_hash" || fail "DevTools overlay verification failed"
+  fi
 fi
 . "$repo/scripts/lib/releases.sh"
 . "$repo/scripts/lib/runtime-shaders.sh"

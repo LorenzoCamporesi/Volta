@@ -27,3 +27,4 @@ jobs:
       - run: bash -n devtools/build.sh && bash -n scripts/build-gpui-macos.sh
       - run: python3 -m py_compile devtools/prepare-helium.py
       - run: node --test devtools/repack.test.mjs
+      - run: bash devtools/overlay-selection.test.sh

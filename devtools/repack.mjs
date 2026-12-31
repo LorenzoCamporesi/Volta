@@ -144,6 +144,24 @@ export function applyOverlay(base, overlay, engineHash, patchesHash, verifyOutpu
   ensure(!verifyOutput || hash(output)===overlay.outputHash, 'Overlay output hash mismatch');
   return output;
 }
+export function verifyArtifact(data, expected) {
+  ensure(hex(expected) && hash(data)===expected,'Overlay artifact hash mismatch');
+  const overlay=JSON.parse(data);
+  ensure(overlay.format===1 && overlay.revision===revision && overlay.engine===engine &&
+    hex(overlay.engineHash) && hex(overlay.baseHash) && hex(overlay.outputHash) &&
+    overlay.patchesHash===patchHash(), 'Overlay provenance mismatch');
+  ensure(Array.isArray(overlay.changed) && overlay.changed.length>0, 'Empty overlay');
+  const ids=new Set(), paths=new Set();
+  for (const {id,path,original,stock,replacement,bytes} of overlay.changed) {
+    ensure(Number.isInteger(id) && safePath(path) && !ids.has(id) && !paths.has(path) &&
+      hex(original) && hex(stock) && hex(replacement) && stock!==replacement &&
+      typeof bytes==='string', 'Invalid overlay mapping');
+    const data=Buffer.from(bytes,'base64');
+    ensure(data.toString('base64')===bytes && hash(decoded(data))===replacement, 'Overlay replacement mismatch');
+    ids.add(id); paths.add(path);
+  }
+  return overlay;
+}
 function main() {
   const [cmd,...args]=process.argv.slice(2);
   if (cmd==='create') {
@@ -153,18 +171,22 @@ function main() {
     const data=Buffer.from(JSON.stringify(overlay)+'\n');
     writeFileSync(out,data,{flag:'wx'});
     console.log(`Overlay SHA256: ${hash(data)}; ${overlay.changed.length} resources`);
+  } else if (cmd==='verify') {
+    ensure(args.length===2,'Usage: verify OVERLAY_JSON EXPECTED_OVERLAY_SHA256');
+    const overlay=verifyArtifact(read(args[0]),args[1]);
+    console.log(`Verified DevTools overlay artifact: ${overlay.changed.length} resources`);
   } else if (cmd==='apply') {
     ensure(args.length===4,'Usage: apply PACK ENGINE_BINARY OVERLAY_JSON EXPECTED_OVERLAY_SHA256');
     const [pack,binary,file,expected]=args;
     const data=read(file);
-    ensure(hex(expected) && hash(data)===expected,'Overlay artifact hash mismatch');
+    const overlay=verifyArtifact(data,expected);
     ensure(realpathSync(pack)===join(realpathSync(dirname(pack)),basename(pack)),'Pack must be an actual file, not a symlink');
-    const output=applyOverlay(read(pack),JSON.parse(data),hash(read(binary)),patchHash());
+    const output=applyOverlay(read(pack),overlay,hash(read(binary)),patchHash());
     const tmp=pack+'.volta-new';
     writeFileSync(tmp,output,{flag:'wx',mode:statSync(pack).mode});
     renameSync(tmp,pack);
     console.log(`Verified DevTools overlay: ${hash(output)}`);
-  } else throw new Error('Expected create or apply');
+  } else throw new Error('Expected create, verify or apply');
 }
 if (process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
   try { main(); } catch(error) { console.error(error.message); process.exitCode=1; }

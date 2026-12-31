@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,mkdirSync,writeFileSync,rmSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {brotliCompressSync} from 'node:zlib';
-import {readPack,writePack,decoded,hash,makeOverlay,applyOverlay} from './repack.mjs';
+import {readPack,writePack,decoded,hash,makeOverlay,applyOverlay,verifyArtifact} from './repack.mjs';
 
 const digest=hash(Buffer.from('fixture'));
 const sample=Buffer.from('original network bytes');
@@ -67,4 +68,35 @@ test('actual engine pack roundtrip and change preserving all other resources',{s
   for(const [id,bytes] of before.data) {
     if(id!==53160) assert.deepEqual(after.data.get(id),bytes);
   }
+});
+
+test('checked-in macOS overlay matches its checksum and source patches',()=>{
+  const artifact=readFileSync(fileURLToPath(new URL('./overlays/macos-arm64.json',import.meta.url)));
+  const expected=readFileSync(fileURLToPath(new URL('./overlays/macos-arm64.sha256',import.meta.url)),'utf8').trim();
+  const overlay=verifyArtifact(artifact,expected);
+  assert.ok(overlay.changed.length > 0);
+  assert.throws(()=>verifyArtifact(Buffer.concat([artifact,Buffer.from(' ')]),expected),/artifact hash/);
+  const stale=Buffer.from(JSON.stringify({...overlay,patchesHash:digest}));
+  assert.throws(()=>verifyArtifact(stale,hash(stale)),/provenance/);
+  const changed=Buffer.from(JSON.stringify({...overlay,changed:[{...overlay.changed[0],bytes:''}]}));
+  assert.throws(()=>verifyArtifact(changed,hash(changed)),/replacement/);
+});
+test('checked-in overlay applies to its exact engine and preserves every other entry',
+  {skip:!process.env.VOLTA_TEST_ENGINE_PACK || !process.env.VOLTA_TEST_ENGINE_BINARY},()=>{
+  const artifact=readFileSync(fileURLToPath(new URL('./overlays/macos-arm64.json',import.meta.url)));
+  const expected=readFileSync(fileURLToPath(new URL('./overlays/macos-arm64.sha256',import.meta.url)),'utf8').trim();
+  const overlay=verifyArtifact(artifact,expected);
+  const base=readFileSync(process.env.VOLTA_TEST_ENGINE_PACK);
+  const before=readPack(base);
+  const engineHash=hash(readFileSync(process.env.VOLTA_TEST_ENGINE_BINARY));
+  const result=applyOverlay(base,overlay,engineHash,overlay.patchesHash);
+  const after=readPack(result);
+  assert.deepEqual(after.aliases,before.aliases);
+  assert.equal(after.data.size,before.data.size);
+  const changed=new Set(overlay.changed.map(entry=>entry.id));
+  for (const [id,bytes] of before.data) {
+    assert.equal(after.data.get(id).equals(bytes),!changed.has(id));
+  }
+  assert.equal(hash(result),overlay.outputHash);
+  assert.throws(()=>applyOverlay(base,overlay,digest,overlay.patchesHash),/provenance/);
 });
