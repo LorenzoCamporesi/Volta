@@ -1,0 +1,211 @@
+--- a/front_end/panels/network/ResourceChunkView.ts
++++ b/front_end/panels/network/ResourceChunkView.ts
+@@ -73,6 +73,69 @@
+ const str_ = i18n.i18n.registerUIStrings('panels/network/ResourceChunkView.ts', UIStrings);
+ const i18nString = i18n.i18n.getLocalizedString.bind(undefined, str_);
+ const i18nLazyString = i18n.i18n.getLazilyComputedLocalizedString.bind(undefined, str_);
++
++export function formatEventPayload(raw: string): string {
++  if (raw.length > 1024 * 1024) {
++    return raw;
++  }
++  const formatGraphQL = (query: string): string => {
++    const tokens = query.match(/"""(?:\\"""|[\s\S])*?"""|"(?:\\.|[^"\\])*"|#[^\r\n]*|\r?\n|[{}]|[^"#{\}\r\n]+|"/g) ?? [];
++    let depth = 0;
++    let line = '';
++    const lines: string[] = [];
++    const flush = (): void => {
++      if (line.trim()) {
++        lines.push('  '.repeat(Math.min(depth, 64)) + line.trim());
++      }
++      line = '';
++    };
++    for (const token of tokens) {
++      if (token === '{') {
++        line = line.trimEnd() + ' {';
++        flush();
++        ++depth;
++      } else if (token === '}') {
++        flush();
++        depth = Math.max(0, depth - 1);
++        line = '}';
++        flush();
++      } else if (token === '\n' || token === '\r\n' || token.startsWith('#')) {
++        line += token.startsWith('#') ? token : '';
++        flush();
++      } else {
++        line += token;
++      }
++    }
++    flush();
++    return lines.join('\n');
++  };
++  const transform = (value: unknown, depth: number): unknown => {
++    if (depth >= 12 || !value || typeof value !== 'object') {
++      return value;
++    }
++    if (Array.isArray(value)) {
++      return value.map(item => transform(item, depth + 1));
++    }
++    return Object.fromEntries(Object.entries(value).map(([key, item]) => {
++      if (key === 'query' && typeof item === 'string') {
++        return [key, formatGraphQL(item)];
++      }
++      if (key === 'data' && typeof item === 'string' && /^[\s]*[\[{]/.test(item)) {
++        try {
++          return [key, transform(JSON.parse(item), depth + 1)];
++        } catch {
++          return [key, item];
++        }
++      }
++      return [key, transform(item, depth + 1)];
++    }));
++  };
++  try {
++    return JSON.stringify(transform(JSON.parse(raw), 0), null, 2);
++  } catch {
++    return /^\s*(?:query|mutation|subscription|fragment)\b/.test(raw) ? formatGraphQL(raw) : raw;
++  }
++}
+ 
+ export interface GridRow {
+   chunk: unknown;
+@@ -288,6 +351,7 @@
+   private clearChunks(): void {
+     // TODO(allada): actually remove frames from request.
+     clearChunkOffsets.set(this.request, this.getRequestChunks().length);
++    this.onChunkDeselected();
+     this.requestUpdate();
+   }
+ 
+@@ -351,8 +415,11 @@
+       return;
+     }
+ 
+-    const content = selectedNode.dataText();
++    const content = formatEventPayload(selectedNode.dataText());
+     const jsonView = await SourceFrame.JSONView.JSONView.createView(content);
++    if (selectedNode !== this.currentSelectedNode) {
++      return;
++    }
+     if (jsonView) {
+       this.sidebarWidget = jsonView;
+       this.requestUpdate();
+--- a/front_end/panels/network/EventSourceMessagesView.ts
++++ b/front_end/panels/network/EventSourceMessagesView.ts
+@@ -14,6 +14,7 @@
+ import * as VisualLogging from '../../ui/visual_logging/visual_logging.js';
+ 
+ import eventSourceMessagesViewStyles from './eventSourceMessagesView.css.js';
++import {formatEventPayload} from './ResourceChunkView.js';
+ 
+ const {repeat} = Directives;
+ 
+@@ -57,6 +58,11 @@
+ export interface ViewInput {
+   messages: readonly SDK.NetworkRequest.EventSourceMessage[];
+   filterSetting: Common.Settings.Setting<string>;
++  selectedMessage: SDK.NetworkRequest.EventSourceMessage|null;
++  formattedPreview: string;
++  showRaw: boolean;
++  onSelect: (message: SDK.NetworkRequest.EventSourceMessage|null) => void;
++  onToggleRaw: () => void;
+   onClear: () => void;
+   onFilterChanged: (event: Event) => void;
+   onRowContextMenu: (message: SDK.NetworkRequest.EventSourceMessage, event: MouseEvent) => void;
+@@ -84,6 +90,7 @@
+             style="flex-grow: 0.4"></devtools-toolbar-input>
+       </devtools-toolbar>
+       <devtools-data-grid name=${i18nString(UIStrings.eventSource)} autoscroll striped
++        @deselect=${() => input.onSelect(null)}
+         .template=${html`
+           <table>
+             <thead>
+@@ -97,7 +104,9 @@
+             <tbody>
+               ${repeat(input.messages, message => message, message => {
+                 const date = new Date(message.time * 1000);
+-                return html`<tr @contextmenu=${(e: MouseEvent) => {
++                return html`<tr ?selected=${input.selectedMessage === message}
++                              @select=${() => input.onSelect(message)}
++                              @contextmenu=${(e: MouseEvent) => {
+                                 e.preventDefault();
+                                 input.onRowContextMenu(message, e);
+                               }}>
+@@ -110,6 +119,11 @@
+           </table>
+         `}>
+       </devtools-data-grid>
++      ${input.selectedMessage ? html`
++        <section class="event-message-preview">
++          <button @click=${input.onToggleRaw}>${i18n.i18n.lockedString(input.showRaw ? 'Show formatted' : 'Show raw')}</button>
++          <pre>${input.showRaw ? input.selectedMessage.data : input.formattedPreview}</pre>
++        </section>` : ''}
+     </div>
+   `, target, {container: {attributes: {jslog: `${VisualLogging.pane('event-stream').track({resize: true})}`}}});
+   // clang-format on
+@@ -119,6 +133,9 @@
+   private readonly request: SDK.NetworkRequest.NetworkRequest;
+   private messageFilterSetting: Common.Settings.Setting<string>;
+   private filterRegex: RegExp|null = null;
++  private selectedMessage: SDK.NetworkRequest.EventSourceMessage|null = null;
++  private formattedPreview = '';
++  private showRaw = false;
+   #view: View;
+ 
+   constructor(request: SDK.NetworkRequest.NetworkRequest, view: View = DEFAULT_VIEW) {
+@@ -158,6 +175,8 @@
+ 
+   private clearMessages(): void {
+     clearMessageOffsets.set(this.request, this.request.eventSourceMessages().length);
++    this.selectedMessage = null;
++    this.formattedPreview = '';
+     this.requestUpdate();
+   }
+ 
+@@ -199,6 +218,18 @@
+ 
+     const input: ViewInput = {
+       messages,
++      selectedMessage: this.selectedMessage,
++      formattedPreview: this.formattedPreview,
++      showRaw: this.showRaw,
++      onSelect: message => {
++        this.selectedMessage = message;
++        this.formattedPreview = message ? formatEventPayload(message.data) : '';
++        this.requestUpdate();
++      },
++      onToggleRaw: () => {
++        this.showRaw = !this.showRaw;
++        this.requestUpdate();
++      },
+       filterSetting: this.messageFilterSetting,
+       onClear: this.clearMessages.bind(this),
+       onFilterChanged: this.onFilterChanged.bind(this),
+--- a/front_end/panels/network/eventSourceMessagesView.css
++++ b/front_end/panels/network/eventSourceMessagesView.css
+@@ -15,5 +15,24 @@
+   .event-source-messages-view devtools-data-grid {
+     flex: auto;
+     border: none;
++    min-height: 0;
++  }
++
++  .event-message-preview {
++    flex: 0 0 40%;
++    display: flex;
++    flex-direction: column;
++    align-items: flex-start;
++    min-height: 0;
++    border-top: 1px solid var(--sys-color-divider);
++    padding: 6px;
++  }
++
++  .event-message-preview pre {
++    overflow: auto;
++    white-space: pre-wrap;
++    overflow-wrap: anywhere;
++    width: 100%;
++    margin: 4px 0 0;
+   }
+ }

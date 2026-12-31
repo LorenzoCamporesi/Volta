@@ -1,0 +1,107 @@
+--- a/front_end/panels/network/NetworkLogView.ts
++++ b/front_end/panels/network/NetworkLogView.ts
+@@ -589,6 +589,8 @@
+   private readonly headerHeightInternal: number;
+   private readonly groupLookups: Map<string, GroupLookupInterface>;
+   private activeGroupLookup: GroupLookupInterface|null;
++  private readonly groupingSelect: HTMLSelectElement;
++  private readonly groupingSetting: Common.Settings.Setting<string>;
+   private readonly textFilterUI: UI.FilterBar.TextFilterUI;
+   private readonly invertFilterUI: UI.FilterBar.CheckboxFilterUI;
+   private readonly moreFiltersDropDownUI: MoreFiltersDropDownUI|undefined;
+@@ -665,6 +667,9 @@
+ 
+     this.groupLookups = new Map();
+     this.groupLookups.set('Frame', new NetworkFrameGrouper(this));
++    this.groupLookups.set('Domain', new RequestGrouper(this, request => request.domain));
++    this.groupLookups.set('Method', new RequestGrouper(this, request => request.requestMethod));
++    this.groupingSetting = Common.Settings.Settings.instance().createSetting('volta-network-grouping', 'None');
+ 
+     this.activeGroupLookup = null;
+ 
+@@ -691,6 +696,22 @@
+     this.moreFiltersDropDownUI = new MoreFiltersDropDownUI();
+     this.moreFiltersDropDownUI.addEventListener(UI.FilterBar.FilterUIEvents.FILTER_CHANGED, this.filterChanged, this);
+     filterBar.addFilter(this.moreFiltersDropDownUI);
++    this.groupingSelect = filterBar.element.createChild('select', 'chrome-select');
++    UI.ARIAUtils.setLabel(this.groupingSelect, i18n.i18n.lockedString('Group requests'));
++    for (const [value, label] of [
++      ['None', 'Group: none'], ['Frame', 'Group: frame'], ['Domain', 'Group: domain'], ['Method', 'Group: method'],
++    ]) {
++      const option = this.groupingSelect.createChild('option');
++      option.value = value;
++      option.textContent = i18n.i18n.lockedString(label);
++    }
++    this.groupingSelect.addEventListener('change', () => {
++      const value = this.groupingSelect.value;
++      this.groupingSetting.set(value === 'Frame' ? 'None' : value);
++      Common.Settings.Settings.instance().resolve(Settings.NetworkSettings.groupByFrameSettingDescriptor)
++          .set(value === 'Frame');
++      this.updateGroupByFrame();
++    });
+ 
+     this.resourceCategoryFilterUI =
+         new UI.FilterBar.NamedBitSetFilterUI(filterItems, this.networkResourceTypeFiltersSetting);
+@@ -745,7 +766,9 @@
+   private updateGroupByFrame(): void {
+     const value =
+         Common.Settings.Settings.instance().resolve(Settings.NetworkSettings.groupByFrameSettingDescriptor).get();
+-    this.setGrouping(value ? 'Frame' : null);
++    const group = value ? 'Frame' : this.groupingSetting.get();
++    this.groupingSelect.value = group;
++    this.setGrouping(group === 'None' ? null : group);
+   }
+ 
+   private static sortSearchValues(key: string, values: string[]): void {
+@@ -2871,6 +2894,51 @@
+   reset(): void;
+ }
+ 
++class RequestGrouper implements GroupLookupInterface {
++  private readonly groups = new Map<string, RequestGroupNode>();
++
++  constructor(private readonly view: NetworkLogView,
++              private readonly key: (request: SDK.NetworkRequest.NetworkRequest) => string) {
++  }
++
++  groupNodeForRequest(request: SDK.NetworkRequest.NetworkRequest): NetworkGroupNode|null {
++    const key = this.key(request);
++    if (!key) {
++      return null;
++    }
++    let node = this.groups.get(key);
++    if (!node) {
++      node = new RequestGroupNode(this.view, key);
++      this.groups.set(key, node);
++    }
++    return node;
++  }
++
++  reset(): void {
++    this.groups.clear();
++  }
++}
++
++class RequestGroupNode extends NetworkGroupNode {
++  constructor(view: NetworkLogView, private readonly groupName: string) {
++    super(view);
++  }
++
++  override displayName(): string {
++    return this.groupName;
++  }
++
++  override renderCell(cell: HTMLElement, columnId: string): void {
++    super.renderCell(cell, columnId);
++    const columnIndex = (this.dataGrid as DataGrid.DataGrid.DataGridImpl<unknown>).indexOfVisibleColumn(columnId);
++    if (columnIndex === 0) {
++      UI.UIUtils.createTextChild(cell, this.groupName);
++      UI.Tooltip.Tooltip.install(cell, this.groupName);
++      this.setCellAccessibleName(this.groupName, cell, columnId);
++    }
++  }
++}
++
+ export const overrideFilter = {
+   yes: 'yes',
+   no: 'no',

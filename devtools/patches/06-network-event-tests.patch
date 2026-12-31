@@ -1,0 +1,36 @@
+--- a/front_end/panels/network/ResourceWebSocketFrameView.test.ts
++++ b/front_end/panels/network/ResourceWebSocketFrameView.test.ts
+@@ -10,8 +10,33 @@
+ import {createNetworkRequest} from '../../testing/NetworkRequestHelpers.js';
+ 
+ import * as Network from './network.js';
++import {formatEventPayload} from './ResourceChunkView.js';
+ 
+ describeWithEnvironment('ResourceWebSocketFrameView', () => {
++  it('formats nested ATP data without mutating the source message', () => {
++    const raw = JSON.stringify({event: 'agent.text.delta', data: JSON.stringify({delta: 'hello'})});
++    const formatted = formatEventPayload(raw);
++    assert.deepEqual(JSON.parse(formatted), {event: 'agent.text.delta', data: {delta: 'hello'}});
++    assert.strictEqual(JSON.parse(raw).data, '{"delta":"hello"}');
++  });
++
++  it('formats GraphQL documents without changing braces inside quoted strings', () => {
++    const raw = 'query Example { user(name: "{test}") { id } }';
++    const result = formatEventPayload(raw);
++    assert.include(result, 'name: "{test}"');
++    assert.include(result, '\n');
++    const wrapped = JSON.parse(formatEventPayload(JSON.stringify({query: raw, variables: {x: 2}})));
++    assert.strictEqual(wrapped.query, result);
++    assert.deepEqual(wrapped.variables, {x: 2});
++  });
++
++  it('preserves ordinary non-JSON data and large payloads verbatim', () => {
++    assert.strictEqual(formatEventPayload('plain text'), 'plain text');
++    assert.strictEqual(formatEventPayload('{"data":"invalid JSON"}'), '{\n  "data": "invalid JSON"\n}');
++    const large = 'x'.repeat(1024 * 1024 + 1);
++    assert.strictEqual(formatEventPayload(large), large);
++  });
++
+   for (const {name,
+               text,
+               length} of [{name: 'ASCII text', text: 'hello', length: '5\xA0B'},

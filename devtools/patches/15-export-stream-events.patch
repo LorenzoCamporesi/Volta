@@ -1,0 +1,223 @@
+--- a/front_end/panels/network/EventSourceMessagesView.ts
++++ b/front_end/panels/network/EventSourceMessagesView.ts
+@@ -14,7 +14,7 @@
+ import * as VisualLogging from '../../ui/visual_logging/visual_logging.js';
+ 
+ import eventSourceMessagesViewStyles from './eventSourceMessagesView.css.js';
+-import {formatEventPayload} from './ResourceChunkView.js';
++import {exportStreamEvents, formatEventPayload, streamExportTitle} from './ResourceChunkView.js';
+ 
+ const {repeat} = Directives;
+ 
+@@ -64,6 +64,7 @@
+   onSelect: (message: SDK.NetworkRequest.EventSourceMessage|null) => void;
+   onToggleRaw: () => void;
+   onClear: () => void;
++  onExport: () => void;
+   onFilterChanged: (event: Event) => void;
+   onRowContextMenu: (message: SDK.NetworkRequest.EventSourceMessage, event: MouseEvent) => void;
+ }
+@@ -82,6 +83,11 @@
+             @click=${input.onClear}
+             .variant=${Buttons.Button.Variant.TOOLBAR}
+             .jslogContext=${'clear'}></devtools-button>
++        <devtools-button title=${streamExportTitle} .iconName=${'download'}
++            aria-label=${streamExportTitle}
++            @click=${input.onExport}
++            .variant=${Buttons.Button.Variant.TOOLBAR}
++            .jslogContext=${'export'}></devtools-button>
+         <devtools-toolbar-input
+             type="filter"
+             placeholder=${i18nString(UIStrings.filterByRegex)}
+@@ -232,6 +238,7 @@
+       },
+       filterSetting: this.messageFilterSetting,
+       onClear: this.clearMessages.bind(this),
++      onExport: () => { void exportStreamEvents(this.request, 'sse'); },
+       onFilterChanged: this.onFilterChanged.bind(this),
+       onRowContextMenu: this.onRowContextMenu.bind(this),
+     };
+--- a/front_end/panels/network/ResourceChunkView.ts
++++ b/front_end/panels/network/ResourceChunkView.ts
+@@ -8,6 +8,7 @@
+ import * as Platform from '../../core/platform/platform.js';
+ import type * as SDK from '../../core/sdk/sdk.js';
+ import * as TextUtils from '../../core/text_utils/text_utils.js';
++import * as Workspace from '../../models/workspace/workspace.js';
+ import * as Buttons from '../../ui/components/buttons/buttons.js';
+ import * as DataGrid from '../../ui/legacy/components/data_grid/data_grid.js';
+ import * as SourceFrame from '../../ui/legacy/components/source_frame/source_frame.js';
+@@ -137,6 +138,43 @@
+   }
+ }
+ 
++export type StreamExportKind = 'sse'|'websocket';
++export const streamExportTitle: Common.UIString.LocalizedString = i18n.i18n.lockedString(
++    'Export all captured events as JSON (including hidden and cleared rows; may contain sensitive data)');
++
++export function serializeStreamEvents(request: SDK.NetworkRequest.NetworkRequest, kind: StreamExportKind): string {
++  const events = kind === 'sse' ?
++      request.eventSourceMessages().map(({time, eventName, eventId, data}) => ({
++        timeSeconds: time, eventName, eventId, data,
++      })) :
++      request.frames().map(({time, type, opCode, mask, text}) => ({
++        timeSeconds: time, direction: type, opcode: opCode, mask,
++        payloadEncoding: type === 'error' || opCode === 1 ? 'text' : 'base64', payload: text,
++      }));
++  return JSON.stringify({
++    version: 1,
++    protocol: kind,
++    url: request.url() || null,
++    startedBeforeCapture: request.streamStartedBeforeCapture,
++    captureScope: 'retained-events-only',
++    timeBasis: 'DevTools pseudo wall time in seconds (estimated for late attachment)',
++    exportedAt: new Date().toISOString(),
++    events,
++  }, null, 2) + '\n';
++}
++
++let exportSequence = 0;
++export async function exportStreamEvents(request: SDK.NetworkRequest.NetworkRequest, kind: StreamExportKind):
++    Promise<void> {
++  const data = new TextUtils.ContentData.ContentData(serializeStreamEvents(request, kind), false, 'application/json');
++  // Unique names also prevent concurrent save dialogs from sharing FileManager callbacks.
++  const filename = `volta-${kind}-${Date.now()}-${++exportSequence}.json` as Platform.DevToolsPath.RawPathString;
++  const manager = Workspace.FileManager.FileManager.instance();
++  if (await manager.save(filename, data, /* forceSaveAs=*/ true)) {
++    manager.close(filename);
++  }
++}
++
+ export interface GridRow {
+   chunk: unknown;
+   item: DataGridItem;
+@@ -149,6 +187,7 @@
+ 
+ export interface ViewInput {
+   onClear: () => void;
++  onExport?: () => void;
+   selectedFilterType: string;
+   onFilterTypeChange: (event: Event) => void;
+   filterUsingRegexHint: Common.UIString.LocalizedString;
+@@ -195,6 +234,17 @@
+               aria-label=${i18nString(UIStrings.clearAll)}
+               @click=${input.onClear}>
+           </devtools-button>
++          ${input.onExport ? html`
++            <devtools-button
++                .data=${{
++                  variant: Buttons.Button.Variant.TOOLBAR,
++                  iconName: 'download',
++                  title: streamExportTitle,
++                  jslogContext: 'export',
++                } as Buttons.Button.ButtonData}
++                aria-label=${streamExportTitle}
++                @click=${input.onExport}>
++            </devtools-button>` : ''}
+           <select
+               class="chrome-select"
+               aria-label=${i18nString(UIStrings.filter)}
+@@ -288,6 +338,10 @@
+     return defaultHeaderTemplate();
+   }
+ 
++  protected get streamExportKind(): StreamExportKind|null {
++    return null;
++  }
++
+   abstract getRequestChunks(): Chunk[];
+   abstract createGridItem(chunk: Chunk): DataGridItem;
+   abstract chunkFilter(chunk: Chunk): boolean;
+@@ -454,8 +508,12 @@
+       };
+     });
+ 
++    const streamExportKind = this.streamExportKind;
+     const input: ViewInput = {
+       onClear: this.clearChunks.bind(this),
++      onExport: streamExportKind ? () => {
++        void exportStreamEvents(this.request, streamExportKind);
++      } : undefined,
+       selectedFilterType: this.filterType ?? 'all',
+       onFilterTypeChange: this.onFilterTypeChanged.bind(this),
+       filterUsingRegexHint: this.filterUsingRegexHint,
+--- a/front_end/panels/network/ResourceWebSocketFrameView.test.ts
++++ b/front_end/panels/network/ResourceWebSocketFrameView.test.ts
+@@ -10,7 +10,7 @@
+ import {createNetworkRequest} from '../../testing/NetworkRequestHelpers.js';
+ 
+ import * as Network from './network.js';
+-import {formatEventPayload} from './ResourceChunkView.js';
++import {formatEventPayload, serializeStreamEvents} from './ResourceChunkView.js';
+ 
+ describeWithEnvironment('ResourceWebSocketFrameView', () => {
+   it('formats nested ATP data without mutating the source message', () => {
+@@ -37,6 +37,46 @@
+     assert.strictEqual(formatEventPayload(large), large);
+   });
+ 
++  it('exports all retained WebSocket frames, preserving order, direction, errors and encoded binary payloads', () => {
++    const request = createNetworkRequest({url: 'wss://example.test/socket'});
++    const frameType = SDK.NetworkRequest.WebSocketFrameType;
++    const raw = '{"data":"{\"delta\":\"hello\"}"}';
++    request.addFrame({type: frameType.Receive, time: 12.345, text: raw, opCode: 1, mask: false});
++    request.addFrame({type: frameType.Send, time: 12.346, text: 'AAEC/w==', opCode: 2, mask: true});
++    request.addFrame({type: frameType.Error, time: 12.347, text: 'test error', opCode: -1, mask: false});
++    const result = JSON.parse(serializeStreamEvents(request, 'websocket'));
++    assert.strictEqual(result.url, 'wss://example.test/socket');
++    assert.strictEqual(result.captureScope, 'retained-events-only');
++    assert.deepEqual(result.events, [
++      {timeSeconds: 12.345, direction: 'receive', opcode: 1, mask: false, payloadEncoding: 'text', payload: raw},
++      {timeSeconds: 12.346, direction: 'send', opcode: 2, mask: true, payloadEncoding: 'base64', payload: 'AAEC/w=='},
++      {timeSeconds: 12.347, direction: 'error', opcode: -1, mask: false, payloadEncoding: 'text', payload: 'test error'},
++    ]);
++    assert.lengthOf(request.frames(), 3);
++  });
++
++  it('exports SSE event names, IDs, multiline raw data and late-capture metadata', () => {
++    const request = createNetworkRequest({url: '', mimeType: 'text/event-stream'});
++    request.streamStartedBeforeCapture = true;
++    const raw = 'line 1\nline 2\n{"data":"raw"}';
++    request.addEventSourceMessage(10.25, 'message', '1', raw);
++    request.addEventSourceMessage(10.5, 'done', '', '');
++    const result = JSON.parse(serializeStreamEvents(request, 'sse'));
++    assert.isNull(result.url);
++    assert.isTrue(result.startedBeforeCapture);
++    assert.deepEqual(result.events, [
++      {timeSeconds: 10.25, eventName: 'message', eventId: '1', data: raw},
++      {timeSeconds: 10.5, eventName: 'done', eventId: '', data: ''},
++    ]);
++  });
++
++  it('exports an empty capture as valid JSON without mixing requests', () => {
++    const request = createNetworkRequest({url: 'wss://example.test/empty'});
++    const other = createNetworkRequest({url: 'wss://example.test/other'});
++    other.addFrame({type: SDK.NetworkRequest.WebSocketFrameType.Receive, time: 1, text: 'other', opCode: 1, mask: false});
++    assert.deepEqual(JSON.parse(serializeStreamEvents(request, 'websocket')).events, []);
++  });
++
+   for (const {name,
+               text,
+               length} of [{name: 'ASCII text', text: 'hello', length: '5\xA0B'},
+--- a/front_end/panels/network/ResourceWebSocketFrameView.ts
++++ b/front_end/panels/network/ResourceWebSocketFrameView.ts
+@@ -28,7 +28,7 @@
+ import * as VisualLogging from '../../ui/visual_logging/visual_logging.js';
+ 
+ import {BinaryResourceView} from './BinaryResourceView.js';
+-import {DataGridItem, ResourceChunkView} from './ResourceChunkView.js';
++import {DataGridItem, ResourceChunkView, type StreamExportKind} from './ResourceChunkView.js';
+ 
+ const UIStrings = {
+   /**
+@@ -94,6 +94,10 @@
+     super(request, 'network-web-socket-message-filter', 'resource-web-socket-frame-split-view-state',
+           i18nString(UIStrings.webSocketFrame), i18nString(UIStrings.filterUsingRegex),
+           {jslog: `${VisualLogging.pane('web-socket-messages').track({resize: true})}`});
++  }
++
++  protected override get streamExportKind(): StreamExportKind {
++    return 'websocket';
+   }
+ 
+   override getRequestChunks(): SDK.NetworkRequest.WebSocketFrame[] {

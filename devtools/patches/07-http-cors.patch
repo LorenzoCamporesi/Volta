@@ -1,0 +1,552 @@
+--- a/front_end/panels/network/NetworkPanel.ts
++++ b/front_end/panels/network/NetworkPanel.ts
+@@ -41,6 +41,7 @@
+ import * as Platform from '../../core/platform/platform.js';
+ import * as Root from '../../core/root/root.js';
+ import * as SDK from '../../core/sdk/sdk.js';
++import * as Protocol from '../../generated/protocol.js';
+ import * as Logs from '../../models/logs/logs.js';
+ import * as NetworkTimeCalculator from '../../models/network_time_calculator/network_time_calculator.js';
+ import * as Trace from '../../models/trace/trace.js';
+@@ -1199,6 +1200,7 @@
+   confirmed: boolean;
+   isRepeat: boolean;
+   capturedOrigin?: string;
++  ignoreCors?: boolean;
+ }
+ 
+ export interface ComposerRequest {
+@@ -1228,11 +1230,14 @@
+   if (draft.useCookies && url.origin !== origin.origin) {
+     throw new Error('Cookies may only be used with the inspected page origin.');
+   }
++  if (draft.ignoreCors && draft.useCookies) {
++    throw new Error('CORS bypass requests cannot use browser cookies.');
++  }
+   if (!COMPOSER_METHODS.includes(draft.method)) {
+     throw new Error('Unsupported request method.');
+   }
+-  if ((draft.isRepeat || !['GET', 'HEAD'].includes(draft.method)) && !draft.confirmed) {
+-    throw new Error('Confirm before repeating or sending a potentially mutating request.');
++  if ((draft.ignoreCors || draft.isRepeat || !['GET', 'HEAD'].includes(draft.method)) && !draft.confirmed) {
++    throw new Error('Confirm before repeating, bypassing CORS or sending a potentially mutating request.');
+   }
+   if (draft.body && ['GET', 'HEAD'].includes(draft.method)) {
+     throw new Error('GET and HEAD requests cannot have a body.');
+@@ -1254,7 +1259,7 @@
+     if (isForbiddenHeader(name, value) || name.toLowerCase() === 'user-agent') {
+       throw new Error('Browser-controlled header: ' + name);
+     }
+-    if (url.origin !== origin.origin && !['accept', 'content-type'].includes(name.toLowerCase())) {
++    if (!draft.ignoreCors && url.origin !== origin.origin && !['accept', 'content-type'].includes(name.toLowerCase())) {
+       throw new Error('Custom headers may only be sent to the inspected page origin.');
+     }
+     new Headers([[name, value]]);
+@@ -1316,6 +1321,64 @@
+   })()`;
+ }
+ 
++export function composerCorsPattern(url: string): string {
++  return url.replace(/[?*\\]/g, '\\$&');
++}
++
++export type ComposerCorsAction =
++    {kind: 'block'}|{kind: 'preflight', headers: Protocol.Fetch.HeaderEntry[]}|{kind: 'send'}|
++    {kind: 'response', headers: Protocol.Fetch.HeaderEntry[]};
++
++export function composerCorsAction(request: ComposerRequest, event: {
++  request: {url: string, method: string, headers: Record<string, string>};
++  responseStatusCode?: number;
++  responseHeaders?: Protocol.Fetch.HeaderEntry[];
++  responseErrorReason?: string;
++  redirectedRequestId?: string;
++}): ComposerCorsAction {
++  if (request.credentials !== 'omit' || event.request.url !== request.url || event.redirectedRequestId ||
++      event.responseErrorReason) {
++    return {kind: 'block'};
++  }
++  const headers = Object.entries(event.request.headers);
++  const preflightMethod = headers.find(([name]) => name.toLowerCase() === 'access-control-request-method')?.[1];
++  if (event.request.method === 'OPTIONS' && preflightMethod && event.responseStatusCode === undefined) {
++    if (preflightMethod !== request.method) {
++      return {kind: 'block'};
++    }
++    const requestedHeaders =
++        headers.find(([name]) => name.toLowerCase() === 'access-control-request-headers')?.[1] ?? '';
++    return {
++      kind: 'preflight',
++      headers: [
++        {name: 'Access-Control-Allow-Origin', value: '*'},
++        {name: 'Access-Control-Allow-Methods', value: request.method},
++        {name: 'Access-Control-Allow-Headers', value: requestedHeaders},
++      ],
++    };
++  }
++  if (event.request.method !== request.method) {
++    return {kind: 'block'};
++  }
++  if (event.responseStatusCode === undefined) {
++    return {kind: 'send'};
++  }
++  if ([301, 302, 303, 307, 308].includes(event.responseStatusCode)) {
++    return {kind: 'block'};
++  }
++  return {
++    kind: 'response',
++    headers: [
++      ...(event.responseHeaders ?? []).filter(({name}) => ![
++        'access-control-allow-origin', 'access-control-expose-headers', 'access-control-allow-credentials',
++        'set-cookie', 'set-cookie2',
++      ].includes(name.toLowerCase())),
++      {name: 'Access-Control-Allow-Origin', value: '*'},
++      {name: 'Access-Control-Expose-Headers', value: '*'},
++    ],
++  };
++}
++
+ interface ComposerResponse {
+   status: number;
+   statusText: string;
+@@ -1325,6 +1388,88 @@
+   truncated: boolean;
+ }
+ 
++async function sendComposerCorsBypass(
++    context: SDK.RuntimeModel.ExecutionContext, request: ComposerRequest, signal: AbortSignal):
++    Promise<ComposerResponse> {
++  const manager = context.target().model(SDK.ChildTargetManager.ChildTargetManager);
++  if (!manager || request.credentials !== 'omit') {
++    throw new Error('Isolated CORS bypass is unavailable for this target.');
++  }
++  return await manager.withPrivateHiddenTarget(async target => {
++    const fetchAgent = target.fetchAgent();
++    let originalHeaders: Array<[string, string]> = [];
++    let sent = false;
++    target.registerFetchDispatcher({
++      requestPaused(event): void {
++        const handle = async (): Promise<void> => {
++          const action = composerCorsAction(request, event);
++          if (action.kind === 'preflight') {
++            await fetchAgent.invoke_fulfillRequest({
++              requestId: event.requestId, responseCode: 204, responseHeaders: action.headers,
++            });
++          } else if (action.kind === 'send' && !sent) {
++            sent = true;
++            await fetchAgent.invoke_continueRequest({requestId: event.requestId});
++          } else if (action.kind === 'response' && sent) {
++            originalHeaders = (event.responseHeaders ?? [])
++                                  .filter(({name}) => !['set-cookie', 'set-cookie2'].includes(name.toLowerCase()))
++                                  .map(({name, value}) => [name, value]);
++            await fetchAgent.invoke_continueResponse({
++              requestId: event.requestId,
++              responseCode: event.responseStatusCode,
++              responsePhrase: event.responseStatusText,
++              responseHeaders: action.headers,
++            });
++          } else {
++            await fetchAgent.invoke_failRequest({
++              requestId: event.requestId, errorReason: Protocol.Network.ErrorReason.BlockedByClient,
++            });
++          }
++        };
++        void handle().catch(() => {
++          void fetchAgent.invoke_failRequest({
++            requestId: event.requestId, errorReason: Protocol.Network.ErrorReason.BlockedByClient,
++          });
++        });
++      },
++      authRequired(event): void {
++        void fetchAgent.invoke_continueWithAuth({
++          requestId: event.requestId,
++          authChallengeResponse: {response: Protocol.Fetch.AuthChallengeResponseResponse.CancelAuth},
++        });
++      },
++    });
++    const pattern = composerCorsPattern(request.url);
++    const enabled = await fetchAgent.invoke_enable({
++      patterns: [
++        {urlPattern: pattern, requestStage: Protocol.Fetch.RequestStage.Request},
++        {urlPattern: pattern, requestStage: Protocol.Fetch.RequestStage.Response},
++      ],
++      handleAuthRequests: true,
++    });
++    if (enabled.getError()) {
++      throw new Error('Unable to prepare isolated CORS bypass.');
++    }
++    try {
++      signal.throwIfAborted();
++      const response = await target.runtimeAgent().invoke_evaluate({
++        expression: buildComposerExpression(request, 'null'),
++        awaitPromise: true,
++        returnByValue: true,
++        silent: true,
++        allowUnsafeEvalBlockedByCSP: false,
++      });
++      if (response.getError() || response.exceptionDetails) {
++        throw new Error('Isolated request failed. Check connectivity, TLS, redirects or timeout.');
++      }
++      const result = response.result.value as ComposerResponse;
++      return {...result, headers: originalHeaders};
++    } finally {
++      await fetchAgent.invoke_disable();
++    }
++  }, signal);
++}
++
+ export class RequestComposer extends UI.Widget.VBox {
+   static #instance: RequestComposer|undefined;
+   #method = document.createElement('select');
+@@ -1332,6 +1477,8 @@
+   #headers = document.createElement('textarea');
+   #body = document.createElement('textarea');
+   #cookies = document.createElement('input');
++  #ignoreCors = document.createElement('input');
++  #bypassAbort?: AbortController;
+   #confirm = document.createElement('input');
+   #send = document.createElement('button');
+   #status = document.createElement('div');
+@@ -1379,9 +1526,23 @@
+       form.createChild('label').append(input, ' ', text);
+     };
+     checkbox('Use the inspected page cookies (same origin only)', this.#cookies);
+-    checkbox('Confirm repeat or potentially mutating request', this.#confirm);
++    checkbox('Ignore CORS for this request only (isolated target, no browser cookies)', this.#ignoreCors);
++    checkbox('Confirm repeat, potentially mutating request or CORS bypass', this.#confirm);
++    this.#ignoreCors.addEventListener('change', () => {
++      this.#cookies.checked = false;
++      this.#cookies.disabled = this.#ignoreCors.checked;
++    });
++    for (const input of [this.#method, this.#url, this.#headers, this.#body, this.#cookies, this.#ignoreCors]) {
++      input.addEventListener('input', () => {
++        this.#confirm.checked = false;
++      });
++      input.addEventListener('change', () => {
++        this.#confirm.checked = false;
++      });
++    }
+     form.createChild('div').textContent =
+-        'Requests run in the inspected page. CORS and CSP apply; redirects are blocked. No credentials are copied.';
++        'Normal requests use page CORS/CSP. Ignore CORS uses a temporary hidden target with no browser cookies, ' +
++        'outside the page CSP; the page security settings are not changed. Redirects are blocked.';
+     const actions = form.createChild('div');
+     Object.assign(actions.style, {display: 'flex', gap: '6px', flexWrap: 'wrap'});
+     const button = (label: string, callback: () => void): void => {
+@@ -1430,6 +1591,7 @@
+ 
+   newDraft(): void {
+     this.#generation++;
++    this.#bypassAbort?.abort();
+     this.#loading = false;
+     this.#send.disabled = this.#busy;
+     this.#context = this.#activeContext();
+@@ -1440,6 +1602,8 @@
+     this.#headers.value = '';
+     this.#body.value = '';
+     this.#cookies.checked = false;
++    this.#cookies.disabled = false;
++    this.#ignoreCors.checked = false;
+     this.#confirm.checked = false;
+     this.#output.textContent = '';
+     this.#status.textContent = 'Ready. Nothing is sent until you select Send.';
+@@ -1503,6 +1667,7 @@
+       this.#status.textContent = 'The inspected page changed. Start a new request.';
+       return;
+     }
++    const generation = this.#generation;
+     try {
+       const request = validateComposerRequest({
+         method: this.#method.value,
+@@ -1513,14 +1678,32 @@
+         confirmed: this.#confirm.checked,
+         isRepeat: this.#isRepeat,
+         capturedOrigin: this.#capturedOrigin,
++        ignoreCors: this.#ignoreCors.checked,
+       }, this.#context.origin);
++      const ignoreCors = this.#ignoreCors.checked;
++      this.#ignoreCors.checked = false;
++      this.#cookies.disabled = false;
+       this.#confirm.checked = false;
+       this.#isRepeat = true;
+       this.#busy = true;
+       this.#send.disabled = true;
+       this.#status.textContent = 'Sending…';
+-      const generation = this.#generation;
+       const context = this.#context;
++      if (ignoreCors) {
++        const controller = new AbortController();
++        this.#bypassAbort = controller;
++        const timer = setTimeout(() => controller.abort(new Error('Isolated request timed out.')), 35000);
++        try {
++          const response = await sendComposerCorsBypass(context, request, controller.signal);
++          if (generation === this.#generation && this.#activeContext() === context) {
++            this.#showResponse(response, true);
++          }
++        } finally {
++          clearTimeout(timer);
++          this.#bypassAbort = undefined;
++        }
++        return;
++      }
+       if (!context.frameId) {
+         throw new Error('The inspected page has no frame.');
+       }
+@@ -1557,23 +1740,29 @@
+             'Request failed. Check CORS, CSP, connectivity, redirects or timeout in Network.';
+         return;
+       }
+-      const response = result.object.value as ComposerResponse;
+-      this.#status.textContent = response.status + ' ' + response.statusText + ' · ' + response.elapsed + ' ms' +
+-          (response.truncated ? ' · Body truncated at 256 KiB' : '');
+-      let body = response.body;
+-      if (!response.truncated) {
+-        try {
+-          body = JSON.stringify(JSON.parse(body), null, 2);
+-        } catch {
+-          body = response.body;
+-        }
+-      }
+-      this.#output.textContent = response.headers.map(([name, value]) => name + ': ' + value).join('\n') + '\n\n' + body;
++      this.#showResponse(result.object.value as ComposerResponse, false);
+     } catch (error) {
+-      this.#status.textContent = String(error);
++      if (generation === this.#generation) {
++        this.#status.textContent = String(error);
++      }
+     } finally {
+       this.#busy = false;
+       this.#send.disabled = this.#loading;
+     }
+   }
++
++  #showResponse(response: ComposerResponse, bypass: boolean): void {
++    this.#status.textContent = response.status + ' ' + response.statusText + ' · ' + response.elapsed + ' ms' +
++        (bypass ? ' · CORS bypass (isolated request)' : '') +
++        (response.truncated ? ' · Body truncated at 256 KiB' : '');
++    let body = response.body;
++    if (!response.truncated) {
++      try {
++        body = JSON.stringify(JSON.parse(body), null, 2);
++      } catch {
++        body = response.body;
++      }
++    }
++    this.#output.textContent = response.headers.map(([name, value]) => name + ': ' + value).join('\n') + '\n\n' + body;
++  }
+ }
+--- a/front_end/panels/network/NetworkPanel.test.ts
++++ b/front_end/panels/network/NetworkPanel.test.ts
+@@ -557,3 +557,85 @@
+     assert.include(expression, 'mode: \'cors\'');
+   });
+ });
++
++describe('Volta HTTP request CORS bypass', () => {
++  const page = 'https://app.example.test';
++  const base: Network.NetworkPanel.ComposerDraft = {
++    method: 'POST',
++    url: 'https://api.example.test/path?q=1',
++    headers: 'Content-Type: application/json\nX-Client-Token: manually-provided',
++    body: '{"example":1}',
++    useCookies: false,
++    confirmed: true,
++    isRepeat: false,
++    ignoreCors: true,
++  };
++  const request = Network.NetworkPanel.validateComposerRequest(base, page);
++  const event = {request: {url: request.url, method: 'POST', headers: {}}};
++
++  it('requires explicit consent and excludes browser cookies', () => {
++    assert.throws(() => Network.NetworkPanel.validateComposerRequest({...base, confirmed: false}, page),
++                  'Confirm before');
++    assert.throws(
++        () => Network.NetworkPanel.validateComposerRequest({...base, url: page, useCookies: true}, page),
++        'cannot use browser cookies');
++    assert.throws(() => Network.NetworkPanel.validateComposerRequest({...base, headers: 'Cookie: secret'}, page),
++                  'Browser-controlled');
++    assert.strictEqual(request.credentials, 'omit');
++    assert.deepEqual(request.headers[1], ['X-Client-Token', 'manually-provided']);
++  });
++
++  it('escapes wildcard characters in the exact URL pattern', () => {
++    assert.strictEqual(Network.NetworkPanel.composerCorsPattern(request.url), 'https://api.example.test/path\\?q=1');
++  });
++
++  it('does not allow redirects, different URLs, methods, or credentialed requests', () => {
++    const action = Network.NetworkPanel.composerCorsAction;
++    assert.deepEqual(action(request, event), {kind: 'send'});
++    assert.deepEqual(action(request, {...event, redirectedRequestId: 'previous'}), {kind: 'block'});
++    assert.deepEqual(action(request, {...event, responseStatusCode: 302}), {kind: 'block'});
++    assert.deepEqual(action(request, {...event, request: {...event.request, url: page}}), {kind: 'block'});
++    assert.deepEqual(action(request, {...event, request: {...event.request, method: 'GET'}}), {kind: 'block'});
++    assert.deepEqual(action({...request, credentials: 'same-origin'}, event), {kind: 'block'});
++  });
++
++  it('allows only the chosen method on synthetic preflight', () => {
++    const action = Network.NetworkPanel.composerCorsAction;
++    const preflight = {
++      request: {
++        ...event.request,
++        method: 'OPTIONS',
++        headers: {'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type'},
++      },
++    };
++    assert.deepEqual(action(request, preflight), {
++      kind: 'preflight',
++      headers: [
++        {name: 'Access-Control-Allow-Origin', value: '*'},
++        {name: 'Access-Control-Allow-Methods', value: 'POST'},
++        {name: 'Access-Control-Allow-Headers', value: 'content-type'},
++      ],
++    });
++    preflight.request.headers['Access-Control-Request-Method'] = 'DELETE';
++    assert.deepEqual(action(request, preflight), {kind: 'block'});
++  });
++
++  it('replaces conflicting CORS response headers but excludes Set-Cookie', () => {
++    assert.deepEqual(Network.NetworkPanel.composerCorsAction(request, {
++      ...event,
++      responseStatusCode: 200,
++      responseHeaders: [
++        {name: 'Access-Control-Allow-Origin', value: 'https://old.example'},
++        {name: 'Set-Cookie', value: 'secret'},
++        {name: 'X-Example', value: 'response'},
++      ],
++    }), {
++      kind: 'response',
++      headers: [
++        {name: 'X-Example', value: 'response'},
++        {name: 'Access-Control-Allow-Origin', value: '*'},
++        {name: 'Access-Control-Expose-Headers', value: '*'},
++      ],
++    });
++  });
++});
+--- a/front_end/core/sdk/ChildTargetManager.ts
++++ b/front_end/core/sdk/ChildTargetManager.ts
+@@ -7,6 +7,7 @@
+ import type * as Protocol from '../../generated/protocol.js';
+ import * as Common from '../common/common.js';
+ import * as Host from '../host/host.js';
++import * as ProtocolClient from '../protocol_client/protocol_client.js';
+ 
+ import {PrimaryPageChangeType, ResourceTreeModel} from './ResourceTreeModel.js';
+ import {SDKModel} from './SDKModel.js';
+@@ -35,6 +36,8 @@
+   readonly #childTargetsBySessionId = new Map<Protocol.Target.SessionID, Target>();
+   readonly #childTargetsById = new Map<Protocol.Target.TargetID|'main', Target>();
+   #parentTargetId: Protocol.Target.TargetID|null = null;
++  readonly #privateTargetIds = new Set<Protocol.Target.TargetID>();
++  readonly #privateSessions = new Map<Protocol.Target.SessionID, ProtocolClient.InspectorBackend.TargetBase>();
+ 
+   constructor(parentTarget: Target) {
+     super(parentTarget);
+@@ -72,6 +75,57 @@
+     return Array.from(this.#childTargetsBySessionId.values());
+   }
+ 
++  async withPrivateHiddenTarget<T>(
++      callback: (target: ProtocolClient.InspectorBackend.TargetBase) => Promise<T>,
++      signal: AbortSignal): Promise<T> {
++    signal.throwIfAborted();
++    const created = await this.#targetAgent.invoke_createTarget({
++      url: 'about:blank', background: true, hidden: true,
++    });
++    if (created.getError()) {
++      throw new Error('Unable to create an isolated HTTP request target.');
++    }
++    const targetId = created.targetId;
++    this.#privateTargetIds.add(targetId);
++    this.#targetInfos.delete(targetId);
++    this.fireAvailableTargetsChanged();
++    let session: ProtocolClient.InspectorBackend.TargetBase|undefined;
++    let sessionId: Protocol.Target.SessionID|undefined;
++    try {
++      signal.throwIfAborted();
++      if (this.#targetManager.targetById(targetId)) {
++        throw new Error('The request target was not private.');
++      }
++      const attached = await this.#targetAgent.invoke_attachToTarget({targetId, flatten: true});
++      if (attached.getError()) {
++        throw new Error('Unable to attach the isolated request target.');
++      }
++      signal.throwIfAborted();
++      if (this.#targetManager.targetById(targetId)) {
++        throw new Error('The request target was not private.');
++      }
++      sessionId = attached.sessionId;
++      session = new ProtocolClient.InspectorBackend.TargetBase(this.#parentTarget, sessionId, null);
++      this.#privateSessions.set(sessionId, session);
++      const abort = Promise.withResolvers<never>();
++      const onAbort = (): void => abort.reject(signal.reason);
++      signal.addEventListener('abort', onAbort, {once: true});
++      try {
++        signal.throwIfAborted();
++        return await Promise.race([callback(session), abort.promise]);
++      } finally {
++        signal.removeEventListener('abort', onAbort);
++      }
++    } finally {
++      if (sessionId) {
++        this.#privateSessions.delete(sessionId);
++      }
++      session?.dispose('Private request finished');
++      await this.#targetAgent.invoke_closeTarget({targetId});
++      this.#privateTargetIds.delete(targetId);
++    }
++  }
++
+   override async suspendModel(): Promise<void> {
+     await this.#targetAgent.invoke_setAutoAttach({autoAttach: true, waitForDebuggerOnStart: false, flatten: true});
+   }
+@@ -81,18 +135,29 @@
+   }
+ 
+   override dispose(): void {
++    for (const session of this.#privateSessions.values()) {
++      session.dispose('Parent target disconnected');
++    }
++    this.#privateSessions.clear();
++    this.#privateTargetIds.clear();
+     for (const sessionId of this.#childTargetsBySessionId.keys()) {
+       this.detachedFromTarget({sessionId});
+     }
+   }
+ 
+   targetCreated({targetInfo}: Protocol.Target.TargetCreatedEvent): void {
++    if (this.#privateTargetIds.has(targetInfo.targetId)) {
++      return;
++    }
+     this.#targetInfos.set(targetInfo.targetId, targetInfo);
+     this.fireAvailableTargetsChanged();
+     this.dispatchEventToListeners(Events.TARGET_CREATED, targetInfo);
+   }
+ 
+   targetInfoChanged({targetInfo}: Protocol.Target.TargetInfoChangedEvent): void {
++    if (this.#privateTargetIds.has(targetInfo.targetId)) {
++      return;
++    }
+     this.#targetInfos.set(targetInfo.targetId, targetInfo);
+     const target = this.#childTargetsById.get(targetInfo.targetId);
+     if (target) {
+@@ -143,7 +208,7 @@
+ 
+   async attachedToTarget({sessionId, targetInfo, waitingForDebugger}: Protocol.Target.AttachedToTargetEvent):
+       Promise<void> {
+-    if (this.#parentTargetId === targetInfo.targetId) {
++    if (this.#privateTargetIds.has(targetInfo.targetId) || this.#parentTargetId === targetInfo.targetId) {
+       return;
+     }
+     let type = Type.BROWSER;
+@@ -239,6 +304,12 @@
+   }
+ 
+   detachedFromTarget({sessionId}: Protocol.Target.DetachedFromTargetEvent): void {
++    const privateSession = this.#privateSessions.get(sessionId);
++    if (privateSession) {
++      this.#privateSessions.delete(sessionId);
++      privateSession.dispose('Private request target detached');
++      return;
++    }
+     const target = this.#childTargetsBySessionId.get(sessionId);
+     if (target) {
+       target.dispose('target terminated');

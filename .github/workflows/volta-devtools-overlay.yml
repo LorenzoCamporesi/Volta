@@ -1,0 +1,30 @@
+name: Volta DevTools overlay
+
+on:
+  pull_request:
+    paths:
+      - 'devtools/**'
+      - 'scripts/build-gpui-macos.sh'
+      - '.github/workflows/volta-devtools-overlay.yml'
+  push:
+    branches: [alpha]
+    paths:
+      - 'devtools/**'
+      - 'scripts/build-gpui-macos.sh'
+      - '.github/workflows/volta-devtools-overlay.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: bash -n devtools/build.sh && bash -n scripts/build-gpui-macos.sh
+      - run: python3 -m py_compile devtools/prepare-helium.py
+      - run: node --test devtools/repack.test.mjs
+      - run: bash devtools/overlay-selection.test.sh

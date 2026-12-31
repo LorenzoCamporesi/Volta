@@ -1,0 +1,173 @@
+--- a/front_end/core/sdk/NetworkRequest.ts
++++ b/front_end/core/sdk/NetworkRequest.ts
+@@ -215,6 +215,7 @@
+   connectionId = '0';
+   connectionReused = false;
+   hasNetworkData = false;
++  streamStartedBeforeCapture = false;
+   #formParametersPromise: Promise<NameValue[]|null>|null = null;
+   #requestFormDataPromise: Promise<string|null>|null = Promise.resolve(null);
+   #hasExtraRequestInfo = false;
+@@ -883,6 +884,9 @@
+   }
+ 
+   name(): string {
++    if (this.streamStartedBeforeCapture && !this.url()) {
++      return `${this.resourceType().title()} (${i18n.i18n.lockedString('already open; URL unknown')})`;
++    }
+     if (this.#name) {
+       return this.#name;
+     }
+--- a/front_end/core/sdk/NetworkManager.ts
++++ b/front_end/core/sdk/NetworkManager.ts
+@@ -1180,11 +1180,32 @@
+     this.updateNetworkRequest(networkRequest);
+   }
+ 
++  private observeOpenStream(
++      requestId: Protocol.Network.RequestId, time: number,
++      resourceType: Common.ResourceType.ResourceType): NetworkRequest {
++    const existing = this.#requestsById.get(requestId);
++    if (existing) {
++      return existing;
++    }
++
++    const networkRequest = NetworkRequest.create(
++        requestId, Platform.DevToolsPath.EmptyUrlString, Platform.DevToolsPath.EmptyUrlString,
++        null, null, null, undefined, this.#manager.target().targetManager().getConsole());
++    networkRequest.streamStartedBeforeCapture = true;
++    networkRequest.setResourceType(resourceType);
++    networkRequest.setIssueTime(time, Date.now() / 1000);
++    if (resourceType === Common.ResourceType.resourceTypes.EventSource) {
++      networkRequest.mimeType = Platform.MimeType.MimeType.EVENTSTREAM;
++    } else {
++      networkRequest.protocol = 'websocket';
++    }
++    requestToManagerMap.set(networkRequest, this.#manager);
++    this.startNetworkRequest(networkRequest, null);
++    return networkRequest;
++  }
++
+   webSocketFrameReceived({requestId, timestamp: time, response}: Protocol.Network.WebSocketFrameReceivedEvent): void {
+-    const networkRequest = this.#requestsById.get(requestId);
+-    if (!networkRequest) {
+-      return;
+-    }
++    const networkRequest = this.observeOpenStream(requestId, time, Common.ResourceType.resourceTypes.WebSocket);
+ 
+     networkRequest.addProtocolFrame(response, time, false);
+     networkRequest.responseReceivedTime = time;
+@@ -1193,10 +1214,7 @@
+   }
+ 
+   webSocketFrameSent({requestId, timestamp: time, response}: Protocol.Network.WebSocketFrameSentEvent): void {
+-    const networkRequest = this.#requestsById.get(requestId);
+-    if (!networkRequest) {
+-      return;
+-    }
++    const networkRequest = this.observeOpenStream(requestId, time, Common.ResourceType.resourceTypes.WebSocket);
+ 
+     networkRequest.addProtocolFrame(response, time, true);
+     networkRequest.responseReceivedTime = time;
+@@ -1205,10 +1223,7 @@
+   }
+ 
+   webSocketFrameError({requestId, timestamp: time, errorMessage}: Protocol.Network.WebSocketFrameErrorEvent): void {
+-    const networkRequest = this.#requestsById.get(requestId);
+-    if (!networkRequest) {
+-      return;
+-    }
++    const networkRequest = this.observeOpenStream(requestId, time, Common.ResourceType.resourceTypes.WebSocket);
+ 
+     networkRequest.addProtocolFrameError(errorMessage, time);
+     networkRequest.responseReceivedTime = time;
+@@ -1226,11 +1241,10 @@
+ 
+   eventSourceMessageReceived({requestId, timestamp: time, eventName, eventId, data}:
+                                  Protocol.Network.EventSourceMessageReceivedEvent): void {
+-    const networkRequest = this.#requestsById.get(requestId);
+-    if (!networkRequest) {
+-      return;
+-    }
++    const networkRequest = this.observeOpenStream(requestId, time, Common.ResourceType.resourceTypes.EventSource);
+     networkRequest.addEventSourceMessage(time, eventName, eventId, data);
++    networkRequest.responseReceivedTime = time;
++    this.updateNetworkRequest(networkRequest);
+   }
+ 
+   requestWillBeSentExtraInfo({
+@@ -1374,7 +1388,9 @@
+ 
+   private startNetworkRequest(networkRequest: NetworkRequest, originalRequest: Protocol.Network.Request|null): void {
+     this.#requestsById.set(networkRequest.requestId(), networkRequest);
+-    this.#requestsByURL.set(networkRequest.url(), networkRequest);
++    if (networkRequest.url()) {
++      this.#requestsByURL.set(networkRequest.url(), networkRequest);
++    }
+     const loaderId = networkRequest.loaderId;
+     if (loaderId) {
+       this.#requestsByLoaderId.set(loaderId, networkRequest);
+--- a/front_end/core/sdk/NetworkManager.test.ts
++++ b/front_end/core/sdk/NetworkManager.test.ts
+@@ -2656,6 +2656,61 @@
+           mask: false,
+         },
+       ]);
++    });
++
++    it('observes future frames of a socket opened before DevTools without inventing handshake metadata', () => {
++      const requestId = 'already-open-ws' as Protocol.Network.RequestId;
++      networkDispatcher.webSocketFrameReceived({
++        requestId,
++        timestamp: 1,
++        response: {opcode: 1, mask: false, payloadData: 'first'},
++      });
++      const request = networkManager.requestForId(requestId);
++      assert.exists(request);
++      assert.isTrue(request.streamStartedBeforeCapture);
++      assert.strictEqual(request.resourceType(), Common.ResourceType.resourceTypes.WebSocket);
++      assert.strictEqual(request.url(), '');
++      assert.strictEqual(request.statusCode, 0);
++      assert.strictEqual(request.name(), 'WebSocket (already open; URL unknown)');
++
++      networkDispatcher.webSocketFrameSent({
++        requestId,
++        timestamp: 2,
++        response: {opcode: 1, mask: true, payloadData: 'second'},
++      });
++      assert.strictEqual(networkManager.requestForId(requestId), request);
++      assert.deepEqual(request.frames().map(frame => frame.text), ['first', 'second']);
++
++      networkDispatcher.webSocketClosed({requestId, timestamp: 3});
++      assert.isTrue(request.finished);
++    });
++
++    it('observes future EventSource messages without an initial request event', () => {
++      const requestId = 'already-open-eventsource' as Protocol.Network.RequestId;
++      networkDispatcher.eventSourceMessageReceived({
++        requestId,
++        timestamp: 1,
++        eventName: 'delta',
++        eventId: '1',
++        data: '{"data":{"text":"first"}}',
++      });
++      const request = networkManager.requestForId(requestId);
++      assert.exists(request);
++      assert.isTrue(request.streamStartedBeforeCapture);
++      assert.strictEqual(request.resourceType(), Common.ResourceType.resourceTypes.EventSource);
++      assert.strictEqual(request.mimeType, 'text/event-stream');
++      assert.strictEqual(request.url(), '');
++
++      networkDispatcher.eventSourceMessageReceived({
++        requestId,
++        timestamp: 2,
++        eventName: 'delta',
++        eventId: '2',
++        data: 'second',
++      });
++      assert.strictEqual(networkManager.requestForId(requestId), request);
++      assert.deepEqual(request.eventSourceMessages().map(message => message.data),
++                       ['{"data":{"text":"first"}}', 'second']);
+     });
+ 
+     it('dispatches RequestUpdated when webSocketFrameError occurs', () => {

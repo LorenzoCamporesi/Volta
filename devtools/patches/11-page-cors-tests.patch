@@ -1,0 +1,161 @@
+--- a/front_end/core/sdk/NetworkManager.test.ts
++++ b/front_end/core/sdk/NetworkManager.test.ts
+@@ -3646,3 +3646,158 @@
+     });
+   });
+ });
++
++describe('Volta page CORS override', () => {
++  const scope: SDK.NetworkManager.PageCorsScope = {
++    sourceOrigin: 'https://app.example.test',
++    destinationOrigin: 'https://api.example.test:8443',
++    frameId: 'main-frame',
++  };
++  const event = {
++    frameId: scope.frameId,
++    resourceType: 'Fetch',
++    request: {
++      url: scope.destinationOrigin + '/api',
++      method: 'GET',
++      headers: {Origin: scope.sourceOrigin},
++    },
++    responseStatusCode: 200,
++    responseHeaders: [
++      {name: 'Cache-Control', value: 'public, max-age=600'},
++      {name: 'X-Example', value: 'sample'},
++    ],
++  };
++
++  it('only accepts an exact HTTP(S) destination origin', () => {
++    const parse = SDK.NetworkManager.parsePageCorsOrigin;
++    assert.strictEqual(parse('https://api.example.test:8443/'), scope.destinationOrigin);
++    assert.throws(() => parse('https://api.example.test:8443/path'));
++    assert.throws(() => parse('https://api.example.test:8443?token=x'));
++    assert.throws(() => parse('https://user:pass@api.example.test'));
++    assert.throws(() => parse('file:///tmp/test'));
++  });
++
++  it('matches only source origin, destination origin, and main frame', () => {
++    const action = SDK.NetworkManager.pageCorsResponse;
++    assert.isNotNull(action(scope, event));
++    assert.isNull(action(scope, {...event, frameId: 'other-frame'}));
++    assert.isNull(action(scope, {...event, request: {...event.request, url: 'https://api.example.test/api'}}));
++    assert.isNull(action(scope, {...event, request: {...event.request, url: 'http://api.example.test:8443/api'}}));
++    assert.isNull(action(scope, {...event, request: {...event.request, headers: {Origin: 'https://other.example.test'}}}));
++    assert.isNull(action(scope, {...event, resourceType: 'Document'}));
++    assert.isNull(action(scope, {...event, responseStatusCode: 302}));
++    assert.isNull(action(scope, {...event, redirectedRequestId: 'previous-request'}));
++  });
++
++  it('does not newly grant credentialed reads by default or alter a valid native credential response', () => {
++    const action = SDK.NetworkManager.pageCorsResponse;
++    const modified = action(scope, event);
++    assert.exists(modified);
++    assert.includeDeepMembers(modified!.headers, [
++      {name: 'Access-Control-Allow-Origin', value: '*'},
++      {name: 'Cache-Control', value: 'no-store'},
++    ]);
++    assert.isFalse(modified!.headers.some(({name}) => name.toLowerCase() === 'access-control-allow-credentials'));
++    assert.isNull(action(scope, {
++      ...event,
++      responseHeaders: [
++        {name: 'Access-Control-Allow-Origin', value: scope.sourceOrigin},
++        {name: 'Access-Control-Allow-Credentials', value: 'true'},
++      ],
++    }));
++  });
++
++  it('grants credentials only to the exact source origin when explicitly enabled', () => {
++    const modified = SDK.NetworkManager.pageCorsResponse({...scope, allowCredentials: true}, {
++      ...event,
++      responseHeaders: [...event.responseHeaders, {name: 'Set-Cookie', value: 'not-exposed'}],
++    });
++    assert.exists(modified);
++    assert.includeDeepMembers(modified!.headers, [
++      {name: 'Access-Control-Allow-Origin', value: scope.sourceOrigin},
++      {name: 'Access-Control-Allow-Credentials', value: 'true'},
++      {name: 'Cache-Control', value: 'no-store'},
++    ]);
++    const expose = modified!.headers.find(({name}) => name === 'Access-Control-Expose-Headers');
++    assert.notInclude(expose!.value, 'Set-Cookie');
++  });
++
++  it('synthesizes only a CORS preflight, without caching or private network override', () => {
++    const action = SDK.NetworkManager.pageCorsResponse;
++    const preflight = {
++      ...event,
++      request: {
++        ...event.request,
++        method: 'OPTIONS',
++        headers: {
++          Origin: scope.sourceOrigin,
++          'Access-Control-Request-Method': 'POST',
++          'Access-Control-Request-Headers': 'content-type',
++        },
++      },
++      responseStatusCode: 405,
++    };
++    assert.deepEqual(action(scope, preflight), {
++      kind: 'preflight',
++      headers: [
++        {name: 'Access-Control-Allow-Origin', value: '*'},
++        {name: 'Access-Control-Allow-Methods', value: 'POST'},
++        {name: 'Access-Control-Allow-Headers', value: 'content-type'},
++        {name: 'Access-Control-Max-Age', value: '0'},
++        {name: 'Cache-Control', value: 'no-store'},
++      ],
++    });
++    assert.isNull(action(scope, {
++      ...preflight,
++      request: {...preflight.request, headers: {...preflight.request.headers, 'Access-Control-Request-Private-Network': 'true'}},
++    }));
++  });
++
++  it('enables interception only on the current target and resets on scope change', async () => {
++    const universe = new TestUniverse();
++    const connection = new MockCDPConnection();
++    const otherConnection = new MockCDPConnection();
++    const target = universe.createTarget({connection});
++    universe.createTarget({connection: otherConnection});
++    universe.targetManager.setScopeTarget(target);
++    const runtimeModel = target.model(SDK.RuntimeModel.RuntimeModel);
++    assert.exists(runtimeModel);
++    runtimeModel!.executionContextCreated({
++      id: 1 as Protocol.Runtime.ExecutionContextId,
++      origin: scope.sourceOrigin,
++      name: 'top',
++      uniqueId: 'cors-context',
++      auxData: {frameId: scope.frameId, isDefault: true},
++    });
++    const enabled = sinon.spy();
++    const otherEnabled = sinon.spy();
++    const disabled = sinon.spy();
++    connection.setSuccessHandler('Fetch.enable', params => {
++      enabled(params);
++      return {};
++    });
++    otherConnection.setSuccessHandler('Fetch.enable', params => {
++      otherEnabled(params);
++      return {};
++    });
++    connection.setSuccessHandler('Fetch.disable', () => {
++      disabled();
++      return {};
++    });
++    const manager = universe.multitargetNetworkManager;
++    try {
++      await manager.enablePageCorsOverride(scope.destinationOrigin);
++      assert.strictEqual(manager.pageCorsOverride()?.destinationOrigin, scope.destinationOrigin);
++      sinon.assert.calledOnceWithExactly(enabled, {
++        patterns: [{urlPattern: scope.destinationOrigin + '/*', requestStage: Protocol.Fetch.RequestStage.Response}],
++      });
++      sinon.assert.notCalled(otherEnabled);
++      universe.targetManager.setScopeTarget(null);
++      assert.isNull(manager.pageCorsOverride());
++      sinon.assert.calledOnce(disabled);
++    } finally {
++      await manager.disablePageCorsOverride();
++      universe.dispose();
++    }
++  });
++});
