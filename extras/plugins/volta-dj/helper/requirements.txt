@@ -1,0 +1,4 @@
+kokoro-onnx==0.7.0
+misaki-fork==0.9.6
+soundfile==0.14.0
+sounddevice==0.5.6

@@ -429,12 +429,101 @@ fn panel(
                 id: name.into(),
                 title: name.into(),
                 owner: "dock-test".into(),
+                sidebar_launcher: false,
                 view: view.clone().into(),
             },
             cx,
         );
         (view, handle)
     })
+}
+
+#[gpui::test]
+fn sidebar_dock_launcher_toggles_the_panel_and_keeps_its_view(cx: &mut TestAppContext) {
+    let opened = Opened::open(cx, |_| {});
+    opened.act(
+        cx,
+        Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("addressBar", "sidebar")
+                .set("sidebarWidth", 160.0),
+            from_sync: false,
+        },
+    );
+    opened.act(
+        cx,
+        Action::UpsertDownload {
+            download: Box::new(ardia_state::downloads::Download {
+                id: ardia_state::DownloadId::new("launcher-test"),
+                url: "https://example.com/report.pdf".into(),
+                filename: "report.pdf".into(),
+                path: "/tmp/launcher-test.pdf".into(),
+                state: ardia_state::downloads::DownloadState::Finished,
+                paused: false,
+                dangerous: None,
+                received: 25.0,
+                total: 25.0,
+                speed: 0.0,
+                mime_type: "application/pdf".into(),
+                profile: None,
+                off_the_record: None,
+                staging: None,
+                start_time: None,
+                file: None,
+                extra: Default::default(),
+            }),
+        },
+    );
+    let (chat, launcher) = cx.update(|cx| {
+        let view = cx.new(|_| Panel { name: "chat", kept: 0 });
+        let handle = chrome_slots::register_dock_panel(
+            DockEdge::Right,
+            DockPanel {
+                id: "chat".into(),
+                title: "Chat".into(),
+                owner: "dock-test".into(),
+                sidebar_launcher: true,
+                view: view.clone().into(),
+            },
+            cx,
+        );
+        (view, handle)
+    });
+    opened.settle(cx);
+    let button = opened.bounds(cx, "dock-launcher-chat").expect("chat launcher");
+    let downloads = opened.bounds(cx, "downloads-button").expect("downloads");
+    assert!(button.left() > downloads.right());
+    assert_eq!(button.center().y, downloads.center().y);
+    assert_eq!(button.size, downloads.size);
+    assert!(opened.bounds(cx, "dock-rail-right").is_none());
+    click(&opened, cx, "dock-launcher-chat");
+    opened.settle(cx);
+    assert!(opened.bounds(cx, "panel:chat").is_some());
+    cx.update(|cx| chat.update(cx, |panel, _| panel.kept = 7));
+    click(&opened, cx, "dock-launcher-chat");
+    opened.settle(cx);
+    assert!(opened.bounds(cx, "dock-rail-right").is_none());
+    assert!(opened.bounds(cx, "dock-launcher-chat").is_some());
+    click(&opened, cx, "dock-launcher-chat");
+    opened.settle(cx);
+    assert!(opened.bounds(cx, "panel:chat").is_some());
+    assert_eq!(cx.read(|cx| chat.read(cx).kept), 7);
+    let (_, notes) = panel(cx, DockEdge::Right, "notes");
+    opened.settle(cx);
+    click(&opened, cx, "dock-launcher-chat");
+    opened.settle(cx);
+    assert!(opened.bounds(cx, "panel:chat").is_none());
+    assert!(opened.bounds(cx, "panel:notes").is_some());
+    cx.update(|cx| assert!(chrome_slots::set_muted(SlotId::DockRight, true, cx)));
+    opened.settle(cx);
+    assert!(opened.bounds(cx, "dock-launcher-chat").is_none());
+    cx.update(|cx| {
+        assert!(chrome_slots::set_muted(SlotId::DockRight, false, cx));
+        assert!(launcher.dispose(cx));
+        assert!(notes.dispose(cx));
+    });
+    opened.settle(cx);
+    assert!(opened.bounds(cx, "dock-launcher-chat").is_none());
 }
 
 #[gpui::test]
@@ -2559,6 +2648,7 @@ fn a_background_tab_in_a_dock_viewport_shows_its_site_prompt_under_stock_chrome(
                 id: "viewer".into(),
                 title: "Viewer".into(),
                 owner: "dock-test".into(),
+                sidebar_launcher: false,
                 view: view.into(),
             },
             cx,

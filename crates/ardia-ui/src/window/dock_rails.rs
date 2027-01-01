@@ -318,6 +318,7 @@ mod tests {
                 id: "p.chat".into(),
                 title: "Chat".into(),
                 owner: "plugin:p".into(),
+                sidebar_launcher: false,
                 view: cx.new(|_| Blank).into(),
             };
             let handle = chrome_slots::register_dock_panel(DockEdge::Right, panel, cx);

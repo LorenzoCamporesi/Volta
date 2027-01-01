@@ -25,6 +25,8 @@
     "vault-client": "any client on the internet reaching the Cloud Vault service, which writes its own headers, forwarded hops and request bodies",
     "phone-darwin-notify": "a Darwin notification on iPhone, which any process on the device can post by name and which carries no payload",
     "phone-legacy": "the Expo iPhone app's browser.db (and its -wal), read once by the native core on first launch",
+    "volta-dj-feed": "RSS and Atom documents from feed URLs explicitly configured by the user; their titles, summaries, dates and links are untrusted publisher-provided data",
+    "volta-dj-envai": "Responses from the user-configured Envai Teams deployment, including model-generated text and ATP envelopes",
     "search-engine": "the reply body of the chosen search engine's suggestion endpoint, fetched by the app's URLSession"
   },
   "customEvents": {
@@ -37,6 +39,28 @@
     "ardia:notification": "WebKit's page-world Notification shim posts it to the isolated world. Any page script can send the same; native ignores the claimed origin and requires the main frame, frameInfo.securityOrigin equal to the top origin and the site's permission set to allow (WebKitTab+Site.swift)"
   },
   "rows": [
+    {
+      "id": "volta-dj:feed-input",
+      "source": "volta-dj-feed",
+      "guard": "Explicit HTTPS sources only, no redirects or credentials; bounded UTF-8 XML with DTD/entity declarations refused, fresh dated entries and same-host HTTPS links only. The model receives small excerpts as untrusted evidence, not instructions. Source IDs must match those entries.",
+      "checks": [
+        "extras/plugins/volta-dj/test/radio_test.py#test_feed_fresh_and_changed_news",
+        "extras/plugins/volta-dj/test/radio_test.py#test_atom_and_invalid_links",
+        "extras/plugins/volta-dj/test/radio_test.py#test_only_selected_source_ids_can_be_returned"
+      ],
+      "detected": false
+    },
+    {
+      "id": "volta-dj:envai-turn",
+      "source": "volta-dj-envai",
+      "guard": "The secret is bound to the exact HTTPS origin, never included in feed requests or preferences; preflight requires a dedicated tool-free team. ATP replay must be contiguous and complete, root response only; model output never invokes browser tools, processes, or selects arbitrary URLs.",
+      "checks": [
+        "extras/plugins/volta-dj/test/radio_test.py#test_root_only_and_terminal",
+        "extras/plugins/volta-dj/test/radio_test.py#test_no_paid_turn_when_team_has_tools",
+        "extras/plugins/volta-dj/test/controller.test.ts#API key is not stored in preferences or feed requests"
+      ],
+      "detected": false
+    },
     {
       "id": "orlo-sync:browser-data",
       "source": "orlo-sync-server",

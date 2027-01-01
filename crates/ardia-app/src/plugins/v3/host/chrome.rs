@@ -91,7 +91,13 @@ pub fn dock_mount(ctx: &Arc<PluginCtx>, options: &Map<String, Value>) -> Result<
         .and_then(Value::as_str)
         .and_then(DockEdge::parse)
         .ok_or("edge must be left, right, top or bottom")?;
+    let sidebar_launcher = match options.get("sidebarLauncher") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("sidebarLauncher must be a boolean".into()),
+    };
     Ok(DockMount {
+        sidebar_launcher,
         view: view_of(ctx, options)?,
         id: id.to_owned(),
         title: title.to_owned(),
@@ -187,7 +193,7 @@ pub fn module(ctx: &Arc<PluginCtx>) -> HostModule {
             Signature::new()
                 .param(
                     "options",
-                    "{ id: string; title: string; edge: \"left\" | \"right\" | \"top\" | \"bottom\"; view: string; export?: string; props?: unknown }",
+                    "{ id: string; title: string; edge: \"left\" | \"right\" | \"top\" | \"bottom\"; view: string; export?: string; props?: unknown; sidebarLauncher?: boolean }",
                 )
                 .returns("number"),
             move |args, responder| {

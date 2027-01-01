@@ -198,6 +198,14 @@ export async function customizeGroup(groupId: string) {
 }
 ```
 
+A dock can opt in to a native sidebar launcher with `"sidebarLauncher": true` in its
+manifest declaration (or `sidebarLauncher: true` passed to `registerDock`). The panel starts
+closed in a fresh window, and its chat-style button appears in the right side of the
+vertical sidebar footer. Clicking activates that panel or removes it from the current rail
+without unregistering its view, so other panels remain available. Muted or unavailable
+private-window panels do not expose launchers. Existing dock declarations retain their
+default behavior.
+
 Render `<NativeSlot />` from `ardia/widgets` once inside a wrapper to keep the native element.
 Use `replace` for a fully custom view. An omitted mode appends. Higher priority wins among
 matching replacements, with registration order breaking ties. A keyed and a general replacement

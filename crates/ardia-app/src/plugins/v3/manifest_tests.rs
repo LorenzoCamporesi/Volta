@@ -247,3 +247,13 @@ fn internal_pages_require_a_specific_owned_replacement() {
     }
     assert!(parse(&source.replace("replace", "wrap")).is_err());
 }
+
+#[test]
+fn dock_sidebar_launcher_is_opt_in_and_requires_a_boolean() {
+    let source = include_str!("../../../../../extras/plugins/volta-dj/plugin.json");
+    let manifest = parse(source).expect("the Volta DJ manifest is valid");
+    assert!(manifest.docks[0].sidebar_launcher);
+    assert!(!parse(SIDECHAT).unwrap().docks[0].sidebar_launcher);
+    let invalid = source.replace("\"sidebarLauncher\": true", "\"sidebarLauncher\": \"yes\"");
+    assert!(parse(&invalid).is_err());
+}

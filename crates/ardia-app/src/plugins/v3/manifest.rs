@@ -27,6 +27,7 @@ pub struct DockDecl {
     pub id: String,
     pub title: String,
     pub edge: DockEdge,
+    pub sidebar_launcher: bool,
     pub view: String,
     pub export: String,
 }
@@ -92,6 +93,9 @@ impl ManifestV3 {
             feed(&mut hasher, dock.edge.as_str());
             feed(&mut hasher, &dock.view);
             feed(&mut hasher, &dock.export);
+            if dock.sidebar_launcher {
+                feed(&mut hasher, "sidebarLauncher");
+            }
         }
         hasher.update((self.slots.len() as u64).to_le_bytes());
         for slot in &self.slots {
@@ -296,12 +300,21 @@ fn read_docks(contributes: &Map<String, Value>, problems: &mut Vec<String>) -> V
             if edge.is_none() {
                 problems.push(format!("{at}.edge must be left, right, top or bottom"));
             }
+            let sidebar_launcher = match item.get("sidebarLauncher") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => {
+                    problems.push(format!("{at}.sidebarLauncher must be a boolean"));
+                    false
+                }
+            };
             let view = entry_field(item, "view", &at, problems);
             let export = export_field(item, &at, problems);
             (problems.len() == before).then(|| DockDecl {
                 id: id.to_owned(),
                 title: title.to_owned(),
                 edge: edge.unwrap_or(DockEdge::Right),
+                sidebar_launcher,
                 view,
                 export,
             })
