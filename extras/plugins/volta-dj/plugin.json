@@ -1,0 +1,23 @@
+{
+  "manifest": 3,
+  "id": "volta-dj",
+  "name": "Volta DJ",
+  "version": "0.1.0",
+  "description": "Your personal radio: selected news feeds, Envai Teams chat and local speech alongside your YouTube Music tab.",
+  "main": "src/main.ts",
+  "capabilities": {
+    "process": ["Python 3 helper, Kokoro ONNX and local audio playback"],
+    "fs": ["Plugin storage for temporary synthesized speech"],
+    "net": ["Your configured Envai Teams server and selected HTTPS RSS/Atom feeds"],
+    "browser": true,
+    "tabs": true,
+    "secrets": true,
+    "clipboard": true,
+    "chrome": true
+  },
+  "contributes": {
+    "docks": [{ "id": "volta-dj.radio", "title": "Volta DJ", "edge": "right", "view": "src/panel.tsx" }],
+    "slots": [{ "slot": "settings.section", "key": "general", "mode": "append", "view": "src/settings.tsx" }],
+    "commands": [{ "id": "volta-dj.stop", "title": "Volta DJ: Stop radio and speech" }]
+  }
+}
