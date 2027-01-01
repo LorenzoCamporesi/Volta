@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::primitives::a11y::Accessible;
 use crate::scale::px;
+use ardia_state::docks::{DockEdge, DockOp};
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, ProfileId};
 use ardia_theme::layout::sidebar;
@@ -11,11 +12,13 @@ use gpui::{
     SharedString, Styled, deferred, div, prelude::*,
 };
 
-use crate::chrome_slots::SlotId;
+use crate::chrome_slots::{DockPanel, SlotId};
 use crate::msg::{MenuTarget, Msg};
-use crate::primitives::controls::EmptyDrag;
+use crate::primitives::controls::{EmptyDrag, tooltip};
+use crate::primitives::icons::{Icon, icon};
 use crate::sidebar::header::{
-    DOWNLOADS_SIZE, downloads_button, downloads_in_footer, footer_downloads_inset, has_downloads,
+    DOWNLOADS_GLYPH, DOWNLOADS_RADIUS, DOWNLOADS_SIZE, downloads_button, downloads_in_footer,
+    footer_downloads_inset, has_downloads,
     window_drag,
 };
 use crate::sidebar::pager::with_pager;
@@ -394,12 +397,95 @@ fn footer_side_room_for(c: &Chrome, fit: crate::sidebar::update_button::Fit) -> 
     } else {
         0.0
     };
-    match (downloads, update > 0.0) {
+    let left = match (downloads, update > 0.0) {
         (false, false) => sidebar::INSET,
         (true, false) => side_room_beside_downloads(),
         (false, true) => footer_downloads_inset() + update,
         (true, true) => side_room_beside_downloads() + update,
+    };
+    left.max(launcher_room(launchers(c).len()))
+}
+
+fn launchers(c: &Chrome) -> Vec<(DockEdge, DockPanel)> {
+    if crate::sidebar::header::minimal_parts_hidden(c) {
+        return Vec::new();
     }
+    let limit = ((c.layout.sidebar_width / 2.0 - footer_downloads_inset()) / DOWNLOADS_SIZE)
+        .floor()
+        .max(1.0) as usize;
+    crate::chrome_slots::sidebar_dock_launchers(
+        &c.window.docks,
+        c.window.kind == WindowKind::Incognito,
+    )
+    .into_iter()
+    .take(limit)
+    .collect()
+}
+
+fn launcher_room(count: usize) -> f32 {
+    if count == 0 {
+        0.0
+    } else {
+        footer_downloads_inset() + DOWNLOADS_SIZE * count as f32 + 4.0
+    }
+}
+
+fn dock_launcher(c: &Chrome, edge: DockEdge, panel: DockPanel) -> AnyElement {
+    let rail = c.window.docks.rail(edge);
+    let shown = crate::chrome_slots::shown_dock_panels_in(
+        &c.window.docks,
+        c.window.kind == WindowKind::Incognito,
+    );
+    let ids: Vec<&str> = shown
+        .iter()
+        .filter(|(at, _)| *at == edge)
+        .map(|(_, panel)| panel.id.as_ref())
+        .collect();
+    let open = !rail.collapsed && rail.active_of(&ids) == Some(panel.id.as_ref());
+    let op = if open {
+        DockOp::RemovePanel {
+            edge,
+            panel: panel.id.to_string(),
+        }
+    } else {
+        DockOp::Activate {
+            edge,
+            panel: panel.id.to_string(),
+        }
+    };
+    let selector = format!("dock-launcher-{}", panel.id);
+    let emit = c.emit.clone();
+    let window_id = c.window.id.clone();
+    let p = *c.p;
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector)
+        .a11y_button(panel.title.clone())
+        .a11y_toggled(open)
+        .tooltip(tooltip(panel.title, c.p))
+        .flex_none()
+        .size(px(DOWNLOADS_SIZE))
+        .rounded(px(DOWNLOADS_RADIUS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(open, |this| this.bg(p.toolbar_pressed))
+        .hover(move |style| style.bg(p.toolbar_hover))
+        .active(move |style| style.bg(p.toolbar_pressed))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            emit.send(
+                Msg::Store(Action::Dock {
+                    window: window_id.clone(),
+                    op: op.clone(),
+                }),
+                window,
+                cx,
+            );
+        })
+        .child(icon(Icon::BubblesFill, DOWNLOADS_GLYPH, p.downloads_tint))
+        .into_any_element()
 }
 
 fn in_footer_update(c: &Chrome) -> bool {
@@ -423,7 +509,13 @@ fn dots(c: &Chrome, side_room: f32, position: f32) -> AnyElement {
     let pixel = 1.0 / crate::scale::current();
     let active = ids.iter().position(|id| *id == c.window.profile_id);
     let icons = switcher_icons(saved, active, width - 2.0 * side_room, pixel);
-    let Some(widths) = fitted_cells(&icons, dots_row_room(width, side_room), pixel) else {
+    let has_launcher = !launchers(c).is_empty();
+    let room = if has_launcher {
+        (width - 2.0 * side_room).max(0.0)
+    } else {
+        dots_row_room(width, side_room)
+    };
+    let Some(widths) = fitted_cells(&icons, room, pixel) else {
         with_footer(&key, |s| s.reorder = None);
         crate::sidebar::drag::with_drag(&key, |s| {
             s.profiles.dot = None;
@@ -457,7 +549,7 @@ fn dots(c: &Chrome, side_room: f32, position: f32) -> AnyElement {
             .map(|(j, offset)| within_row(&widths, j, offset))
             .collect()
     });
-    let left = if side_room > sidebar::INSET {
+    let left = if !has_launcher && side_room > sidebar::INSET {
         dots_row_left_inset(width, row, side_room)
     } else {
         0.0
@@ -727,7 +819,11 @@ fn bottom_field_band(c: &Chrome) -> f32 {
 }
 
 fn dots_band(c: &Chrome) -> f32 {
-    if dots_shown(c) || (has_downloads(c) && downloads_in_footer(c)) || in_footer_update(c) {
+    if dots_shown(c)
+        || (has_downloads(c) && downloads_in_footer(c))
+        || in_footer_update(c)
+        || !launchers(c).is_empty()
+    {
         sidebar::FOOTER_HEIGHT
     } else {
         0.0
@@ -786,6 +882,7 @@ fn stock_footer(c: &Chrome, position: f32) -> Option<AnyElement> {
     let footer_downloads = has_downloads(c) && downloads_in_footer(c);
     let footer_update = in_footer_update(c);
     let side_room = footer_side_room(c);
+    let launchers = launchers(c);
     let emit = c.emit.clone();
     Some(
         window_drag(div())
@@ -820,6 +917,22 @@ fn stock_footer(c: &Chrome, position: f32) -> Option<AnyElement> {
                         .right_0()
                         .bottom_0()
                         .child(dots(c, side_room, position)),
+                )
+            })
+            .when(!launchers.is_empty(), |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .right(px(footer_downloads_inset()))
+                        .bottom(px(footer_downloads_inset()))
+                        .h(px(DOWNLOADS_SIZE))
+                        .flex()
+                        .items_center()
+                        .children(
+                            launchers
+                                .into_iter()
+                                .map(|(edge, panel)| dock_launcher(c, edge, panel)),
+                        ),
                 )
             })
             .when(footer_downloads || footer_update, |this| {

@@ -200,6 +200,7 @@ pub struct DockPanel {
     pub id: SharedString,
     pub title: SharedString,
     pub owner: SharedString,
+    pub sidebar_launcher: bool,
     pub view: AnyView,
 }
 
@@ -1028,9 +1029,34 @@ pub fn shown_dock_handles_in(
             .filter(|(_, entry)| table.heard(entry.id))
             .filter(|(_, entry)| !private || table.allows_private(&entry.panel.owner))
             .filter(|(_, entry)| !docks.is_removed(&entry.panel.id))
+            .filter(|(_, entry)| {
+                !entry.panel.sidebar_launcher || docks.edge_of(&entry.panel.id).is_some()
+            })
             .map(|(home, entry)| (docks.edge_of(&entry.panel.id).unwrap_or(home), entry))
             .filter(|(edge, _)| !table.muted[SlotId::dock(*edge).index()])
             .map(|(edge, entry)| (edge, entry.id, entry.panel.clone()))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub fn sidebar_dock_launchers(
+    docks: &ardia_state::docks::Docks,
+    private: bool,
+) -> Vec<(DockEdge, DockPanel)> {
+    with_table(|table| {
+        DockEdge::ALL
+            .into_iter()
+            .flat_map(|home| {
+                table.panels[edge_index(home)]
+                    .iter()
+                    .map(move |entry| (home, entry))
+            })
+            .filter(|(_, entry)| entry.panel.sidebar_launcher && table.heard(entry.id))
+            .filter(|(_, entry)| !private || table.allows_private(&entry.panel.owner))
+            .map(|(home, entry)| (docks.edge_of(&entry.panel.id).unwrap_or(home), entry))
+            .filter(|(edge, _)| !table.muted[SlotId::dock(*edge).index()])
+            .map(|(edge, entry)| (edge, entry.panel.clone()))
             .collect()
     })
     .unwrap_or_default()
@@ -1625,6 +1651,7 @@ mod tests {
                     id: "files".into(),
                     title: "Files".into(),
                     owner: "p".into(),
+                    sidebar_launcher: false,
                     view,
                 },
                 cx,
@@ -1653,6 +1680,7 @@ mod tests {
             id: id.into(),
             title: id.into(),
             owner: "p".into(),
+            sidebar_launcher: false,
             view: cx.new(|_| Blank).into(),
         }
     }
@@ -1950,6 +1978,7 @@ mod tests {
                     id: "granted.chat".into(),
                     title: "Chat".into(),
                     owner: "plugin:granted".into(),
+                    sidebar_launcher: false,
                     view: cx.new(|_| Blank).into(),
                 },
                 cx,
@@ -1960,6 +1989,7 @@ mod tests {
                     id: "withheld.files".into(),
                     title: "Files".into(),
                     owner: "plugin:withheld".into(),
+                    sidebar_launcher: false,
                     view: cx.new(|_| Blank).into(),
                 },
                 cx,

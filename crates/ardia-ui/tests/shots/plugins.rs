@@ -209,6 +209,7 @@ pub(super) fn shoot_plugin_chrome_slots_and_docks() {
                     id: name.to_lowercase().into(),
                     title: name.into(),
                     owner: "shots".into(),
+                    sidebar_launcher: false,
                     view: view.into(),
                 },
                 cx,

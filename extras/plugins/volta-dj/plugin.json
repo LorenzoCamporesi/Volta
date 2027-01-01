@@ -16,7 +16,7 @@
     "chrome": true
   },
   "contributes": {
-    "docks": [{ "id": "volta-dj.radio", "title": "Volta DJ", "edge": "right", "view": "src/panel.tsx" }],
+    "docks": [{ "id": "volta-dj.radio", "title": "Volta DJ", "edge": "right", "sidebarLauncher": true, "view": "src/panel.tsx" }],
     "slots": [{ "slot": "settings.section", "key": "general", "mode": "append", "view": "src/settings.tsx" }],
     "commands": [{ "id": "volta-dj.stop", "title": "Volta DJ: Stop radio and speech" }]
   }
