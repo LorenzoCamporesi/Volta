@@ -91,6 +91,43 @@ export class Radio {
       this.status = `Feed valid: ${result.fresh} recent eligible stories.`;
     });
   }
+  async loadModels(value: Config) {
+    const selected = checkedConfig(value);
+    if (selected.base !== this.config.base) throw Error("Save the Envai URL before loading the model catalog.");
+    await this.operation(async token => {
+      const key = await this.key();
+      if (!this.live(token)) return;
+      const result = await local(selected.python, { action: "models", config: selected, key });
+      if (!this.live(token)) return;
+      this.models = Array.isArray(result.models) ? result.models.filter((x: unknown) => typeof x === "string") : [];
+      this.status = `Connected. ${this.models.length} models available.`;
+    });
+  }
+  async provision(value: Config) {
+    if (this.busy || this.enabled) throw Error("Stop the radio and current operation before configuring Envai.");
+    const selected = checkedConfig(value);
+    if (selected.base !== this.config.base) throw Error("Save the Envai URL and paste its project API key first.");
+    let saved: Config | undefined;
+    await this.operation(async token => {
+      this.status = "Creating or recovering the dedicated Envai team and workspace…";
+      this.changed();
+      const key = await this.key();
+      if (!this.live(token)) return;
+      const result = await local(selected.python, { action: "provision", config: selected, key });
+      if (!this.live(token)) return;
+      if (typeof result.workspace !== "string" || !/^wsp_[A-Za-z0-9_-]+$/.test(result.workspace) || typeof result.team !== "string" || !/^team_[A-Za-z0-9_-]+$/.test(result.team) || typeof result.model !== "string" || !result.model.trim()) throw Error("Invalid provisioning result from Envai.");
+      const configured = checkedConfig({ ...selected, workspace: result.workspace, team: result.team, model: result.model });
+      await set("settings", configured);
+      if (!this.live(token)) return;
+      this.config = configured;
+      this.bulletin = null;
+      this.lastBulletin = null;
+      this.messages = [];
+      this.status = `Volta DJ configured with ${configured.model}.`;
+      saved = configured;
+    });
+    return saved;
+  }
   async check() {
     await this.operation(async token => {
       const key = await this.key();
